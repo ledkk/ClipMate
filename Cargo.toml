@@ -1,0 +1,67 @@
+[package]
+name = "clipmate"
+version = "0.1.0"
+edition = "2024"
+description = "ClipMate — a lightweight, privacy-first clipboard history manager built with gpui-kit"
+license = "MIT"
+default-run = "clipmate"
+
+[dependencies]
+# UI: gpui-kit is a facade over gpui, gpui-base and gpui-component.
+gpui-kit = "0.7.0"
+
+# Error handling
+anyhow = "1"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Identifiers
+uuid = { version = "1", features = ["v4"] }
+
+# Content hashing (dedup)
+sha2 = "0.10"
+
+# Storage
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Platform paths
+dirs = "5"
+
+# Global hotkeys
+global-hotkey = "0.6"
+
+# System tray (requires the `tray-icon` feature to actually show a tray)
+tray-icon = "0.19"
+
+# System clipboard access for the background capture thread
+arboard = "3"
+
+# Image decode/encode + thumbnails
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# 合成 Cmd+V 粘贴到此前活动窗口。
+core-graphics = "0.23"
+# NSPasteboard.changeCount（高效轮询）、NSWorkspace 前台应用（敏感过滤）。
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray"] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSPasteboard",
+    "NSWorkspace",
+    "NSRunningApplication",
+    "NSApplication",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

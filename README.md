@@ -1,0 +1,267 @@
+# ClipMate
+
+一款轻量、快速、隐私优先的跨平台剪贴板历史管理工具。基于 **gpui-kit**（GPUI）构建，常驻系统托盘，通过全局快捷键随时唤出。
+
+界面按设计原型重新实现：主面板 + 完整设置页，采用 Catppuccin Mocha / Latte 配色。
+
+---
+
+## 快速开始
+
+```sh
+cargo run
+```
+
+首次启动会：
+
+1. 在 `~/Library/Application Support/ClipMate/` 下创建 `clipmate.db`、`blobs/` 与（首次修改设置后的）`config.json`；
+2. **静默常驻托盘**（不抢焦点），后台开始记录剪贴板；
+3. 注册全局唤出热键 `⌘⇧V`，按下后弹出面板（760 × 560，居中，浮动置顶，毛玻璃背景）。
+
+设置页可通过面板内 `⌘,` 或托盘菜单「设置...」打开。
+
+### macOS 权限
+
+- **辅助功能（Accessibility）**：合成 `⌘V` 需要授权。
+  `系统设置 → 隐私与安全性 → 辅助功能` 勾选运行 ClipMate 的终端 / 应用。
+- 未授权时应用照常运行，只是“粘贴到原窗口”不会生效（复制到剪贴板仍然有效）。
+
+---
+
+## 界面
+
+### 主面板
+
+- 顶部：搜索框（模糊搜索，命中前缀与子序列）；
+- 中部：虚拟列表，按“固定 / 今天 / 昨天 / 更早”分组，用圆点 + 细线分隔；
+- 列表项：左侧 3px 类型色条（蓝=文本、绿=图片、紫=代码、橙=链接），
+  图片显示缩略图，固定项显示 📌，来源应用以 18×18 彩色首字母徽标在 hover/选中时淡入；
+- 底部：仅右侧显示记录计数；
+- 右键列表项：固定 / 删除 / 清空历史。
+
+### 设置页
+
+左侧导航六项：
+
+| 分区 | 内容 |
+| --- | --- |
+| 通用 | 开机自启、启动时隐藏窗口、界面语言 |
+| 记录 | 最大条数、保留天数、去重合并、内容类型开关（文本/图片/富文本/文件） |
+| 隐私 | 密码管理器过滤、应用黑名单（可增删） |
+| 快捷键 | 唤出主面板（可录制）、快速粘贴、清空历史提示 |
+| 外观 | 主题（浅色/深色/跟随系统）、面板宽高、列表密度、显示来源应用 |
+| 数据 | 存储信息、导入 / 导出 JSON、清空所有历史、重置设置 |
+
+设置修改后即时生效并写入 `config.json`：主题、窗口尺寸、捕获内容类型、
+保留策略、去重开关等都会实时应用（捕获开关通过重启捕获线程生效）。
+
+### 托盘菜单
+
+「显示主面板」「设置...」、打开数据目录、检查更新、关于、退出。
+
+---
+
+## 架构
+
+```
+src/
+├── main.rs        二进制入口
+├── lib.rs         库入口（便于单元测试）
+├── app.rs         应用装配：初始化、键位绑定、键位拦截、开窗
+├── actions.rs     动作定义（GPUI actions! 宏）
+├── models.rs      领域模型：ClipboardEntry / Meta / ContentType / ContentClass / TimeGroup
+├── storage.rs     SQLite（rusqlite）+ Blob + LRU 缓存 + 保留清理 + JSON 导入导出
+├── search.rs      内存倒排索引 + 前缀 + 子序列模糊搜索
+├── capture.rs     独立线程轮询剪贴板：changeCount / 防抖 / 去重 / 敏感过滤 / 类型开关
+├── hotkey.rs      global-hotkey 封装（支持运行时重注册）
+├── tray.rs        tray-icon 封装 + 程序化图标 + 菜单
+├── paste.rs       Cmd+V 合成 + 前台应用缓存
+├── config.rs      config.json 读写（设置数据模型）
+├── theme.rs       Catppuccin 调色板 → 主题 token + 领域颜色映射
+└── ui/
+    ├── mod.rs         布局契约（密度行高、尺寸常量）
+    ├── panel.rs       主面板 + 视图调度（主/设置）
+    ├── list_item.rs   条目行 / 分组行 / 来源徽标
+    └── settings.rs    设置页与全部控件
+
+assets/            图标资源
+├── icon.svg           应用图标源文件（蓝色圆角底 + 白色剪贴板）
+├── icon-mono.svg      单色图标源文件（菜单栏模板）
+├── icon.icns          macOS 应用图标（由脚本生成）
+├── icon-1024.png      通用 PNG（Linux / Windows）
+├── tray-icon.png      macOS 菜单栏模板图标（单色）
+└── tray-icon-color.png 其它平台托盘图标（彩色）
+
+scripts/
+├── gen-icons.sh       从 SVG 生成各平台图标资源
+├── package.sh         跨平台打包入口（按系统分发）
+├── package-macos.sh   打包 macOS .app（可选 .dmg / .zip，支持多架构）
+└── package-linux.sh   打包 Linux tar.gz + .desktop
+
+.github/
+└── workflows/
+    ├── ci.yml         格式 / Clippy / 测试 + Linux release 编译
+    └── release.yml    推送 v* 标签时跨平台打包并发布 GitHub Release
+```
+
+### 关键设计
+
+- **捕获线程**完全独立于 GPUI 的 async executor。macOS 用
+  `NSPasteboard.changeCount` 做 O(1) 变化检测；200ms 防抖后经
+  `std::sync::mpsc` 交给主线程。AppKit 只在主线程访问（前台应用名由 UI 线程缓存后共享）。
+- **去重**：内容 SHA-256 作为 `hash`，SQLite `UNIQUE` + 先查后写实现 O(1) 去重；
+  关闭“去重合并”时为 hash 加随机后缀以允许重复内容共存。
+- **主题**：Catppuccin 调色板集中定义在 `theme.rs` 并写入主题 token，UI 只消费语义颜色。
+- **虚拟列表**：`v_virtual_list` 预先声明每行高度，行高由“列表密度”决定，只渲染可见范围。
+- **键位拦截**：输入组件绑定了 `↑/↓/Esc/⌘⌫`，用 `cx.intercept_keystrokes` 在绑定解析前
+  拦截并派发面板动作，避免被搜索框吞键。
+- **隐私**：无任何网络请求；密码管理器来源自动跳过；应用黑名单可配置。
+
+---
+
+## 数据存储
+
+```sql
+CREATE TABLE entries (
+  id           TEXT PRIMARY KEY,
+  content      TEXT NOT NULL,           -- 文本内容；图片为 blob 相对文件名
+  content_type TEXT NOT NULL,           -- Text | Image | RichText | File
+  timestamp    INTEGER NOT NULL,        -- Unix 毫秒
+  pinned       INTEGER DEFAULT 0,
+  source_app   TEXT,
+  ocr_text     TEXT,
+  hash         TEXT UNIQUE
+);
+CREATE INDEX idx_timestamp ON entries(timestamp DESC);
+CREATE INDEX idx_pinned ON entries(pinned);
+```
+
+图片 PNG 存于 `blobs/<sha256>.png`，数据库只存文件名。
+导入导出使用 `~/Downloads/clipmate-export.json` / `clipmate-import.json`。
+
+---
+
+## 键盘操作（界面上不展示）
+
+| 按键 | 行为 |
+| --- | --- |
+| `↑` / `↓` | 移动选中项 |
+| `Enter` | 粘贴选中项并隐藏面板 |
+| `Esc` | 关闭面板 / 从设置返回 |
+| `⌘1` ~ `⌘9` | 快速粘贴最近第 N 条 |
+| `⌘P` | 固定 / 取消固定 |
+| `⌘⌫` | 删除当前项 |
+| `⌘⇧⌫` | 清空历史（保留固定项） |
+| `⌘,` | 打开设置 |
+
+---
+
+## 图标
+
+程序图标来自 `assets/icon.svg`（蓝底 + 白色剪贴板/复制图形）。菜单栏使用单色模板
+图标 `assets/tray-icon.png`，macOS 会随菜单栏明暗自动反色；Dock / Finder 图标使用
+`assets/icon.icns`。
+
+重新生成（macOS，使用系统自带 `sips` / `iconutil`）：
+
+```sh
+scripts/gen-icons.sh
+```
+
+## 打包
+
+### macOS
+
+```sh
+scripts/package-macos.sh            # 生成 dist/ClipMate.app
+scripts/package-macos.sh --dmg      # 额外生成 dist/ClipMate-<版本>.dmg
+scripts/package-macos.sh --zip      # 额外生成 dist/ClipMate-<版本>.zip
+```
+
+可用环境变量：
+
+- `BUNDLE_ID`（默认 `com.clipmate.app`）
+- `SIGN_ID`（默认 ad-hoc `-`，正式分发请填 Developer ID）
+- `TARGET`（可选，rustup 目标三元组，如 `x86_64-apple-darwin`）：交叉编译指定架构，
+  产物名会追加 `-<TARGET>` 后缀；未设置时使用当前主机架构
+- `LSUI_ELEMENT`（默认 `true`）：`true` 时作为**后台 / 菜单栏应用**——不显示
+  Dock / 程序坞图标，也不出现在 `Cmd+Tab`；设为 `false` 才显示 Dock 图标。
+
+生成的 `.app` 通过 `CFBundleIconFile` 引用 `AppIcon.icns`。应用运行时还会根据
+`config.json` 的 `show_in_dock`（默认 `false`）设置 macOS 的 activation policy，
+确保常驻后台、不进入 `Cmd+Tab`。隐藏窗口后，按全局热键或托盘菜单「显示主面板」
+即可重新唤出（应用层已处理 `NSApp unhide`）。
+
+> ad-hoc 签名下每次重建都会改变二进制签名，macOS 的「辅助功能」授权可能需要重新
+> 勾选；使用固定的 Developer ID 签名可避免。
+
+### Linux
+
+```sh
+scripts/package-linux.sh            # dist/ClipMate-<版本>-linux-<arch>.tar.gz
+```
+
+### 跨平台入口
+
+```sh
+scripts/package.sh                  # 按当前系统分发到上面的脚本
+```
+
+### GitHub Actions 自动打包
+
+仓库内置两条工作流（`.github/workflows/`）：
+
+- **CI**（`ci.yml`）：push / PR 时在 macOS 上执行 `cargo fmt --check`、
+  `cargo clippy --all-targets -- -D warnings` 与 `cargo test`，并在 Ubuntu 上
+  验证 Linux release 能否编译。
+- **Release**（`release.yml`）：推送 `v*` 标签时自动打包各平台产物并发布
+  GitHub Release。
+
+发布一个版本：
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+自动生成的产物：
+
+| 平台 | 文件 |
+| --- | --- |
+| macOS（Apple Silicon） | `ClipMate-<版本>-aarch64-apple-darwin.dmg` / `.zip` |
+| macOS（Intel） | `ClipMate-<版本>-x86_64-apple-darwin.dmg` / `.zip` |
+| Linux（x86_64） | `ClipMate-<版本>-linux-x86_64.tar.gz` |
+
+也可在 GitHub 的 Actions 页面手动触发 Release 工作流：此时仅构建并上传产物
+（下载为 workflow artifact），不会创建 Release。
+
+> macOS 产物默认使用 ad-hoc 签名；如需 Developer ID 正式签名，可在工作流中通过
+> `SIGN_ID` 环境变量接入证书与 notarization。
+
+## 开发
+
+```sh
+cargo fmt
+cargo clippy --all-targets   # 无警告
+cargo test                   # 38 个单元测试
+```
+
+### 阶段状态
+
+- **阶段 1 项目脚手架** ✅
+- **阶段 2 数据层** ✅ models / storage（去重、LRU、容量裁剪、保留清理、导入导出）
+- **阶段 3 捕获引擎** ✅ changeCount / 防抖 / 哈希 / 敏感过滤 / 黑名单 / 类型开关
+- **阶段 4 主面板 UI** ✅ 搜索 + 虚拟列表 + 分组圆点 + 悬停徽标 + 状态栏
+- **阶段 5 交互与热键** ✅ 全局热键、显示/隐藏、Enter 粘贴 + Cmd+V、⌘1~9、右键菜单
+- **阶段 6 系统集成** ✅ 托盘 + 菜单、主题切换、设置持久化
+- **阶段 7 P1 功能** ✅ 图片捕获、固定/删除/清空、导入导出、完整设置页
+- **阶段 8 打磨** ⛔️ OCR、开机自启落地、多语言文案、运行时深浅色跟随窗口外观待完善
+
+### 已知限制 / 待办
+
+- 图片 OCR（macOS Vision / Windows.Media.Ocr）尚未接入；
+- 「开机自启」开关目前只持久化配置，尚未真正注册登录项；
+- 「界面语言」开关只保存选择，界面文案暂未做多语言切换；
+- 「检查更新」「关于」为占位实现；
+- 捕获类型开关中的「富文本」「文件路径」已建模，但当前捕获引擎只产出文本/图片；
+- 时间分组使用本地日历近似（纯 std，未引入 chrono）。

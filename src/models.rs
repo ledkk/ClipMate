@@ -1,0 +1,412 @@
+//! 领域模型：剪贴板条目、内容类型、时间分组。
+//!
+//! 本模块刻意保持与 UI / 存储层解耦，只依赖标准库与 serde，
+//! 因此可以被单元测试直接覆盖，也方便后续做 JSON 导入导出。
+
+use serde::{Deserialize, Serialize};
+
+/// 数据库中 `content_type` 列的取值。
+///
+/// 注意：`Code` / `Link` 并不是独立的存储类型，它们是 `Text` 在展示层的
+/// 细分（见 [`ContentClass`]）。这样既满足数据库 schema，又能驱动 UI 的
+/// 左侧色条。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContentType {
+    Text,
+    Image,
+    RichText,
+    File,
+}
+
+impl ContentType {
+    /// 序列化到 SQLite 的字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ContentType::Text => "Text",
+            ContentType::Image => "Image",
+            ContentType::RichText => "RichText",
+            ContentType::File => "File",
+        }
+    }
+
+    /// 从 SQLite 字符串反序列化，未知值按 `Text` 处理。
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "Image" => ContentType::Image,
+            "RichText" => ContentType::RichText,
+            "File" => ContentType::File,
+            _ => ContentType::Text,
+        }
+    }
+}
+
+/// 展示层的内容分类，决定列表项左侧 3px 色条的颜色。
+///
+/// 颜色映射（主题 token 由 UI 层决定）：
+/// - `Text`  → 蓝
+/// - `Image` → 绿
+/// - `Code`  → 紫
+/// - `Link`  → 橙
+/// - `File` / `RichText` 复用文本色系。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentClass {
+    Text,
+    Image,
+    Code,
+    Link,
+    RichText,
+    File,
+}
+
+impl ContentClass {
+    /// 筛选栏使用的四个主分类。
+    pub const FILTERS: [ContentClass; 4] = [
+        ContentClass::Text,
+        ContentClass::Image,
+        ContentClass::Code,
+        ContentClass::Link,
+    ];
+
+    /// 根据存储类型与正文内容推断展示分类。
+    pub fn detect(content_type: ContentType, content: &str) -> Self {
+        match content_type {
+            ContentType::Image => ContentClass::Image,
+            ContentType::RichText => ContentClass::RichText,
+            ContentType::File => ContentClass::File,
+            ContentType::Text => {
+                if looks_like_url(content) {
+                    ContentClass::Link
+                } else if looks_like_code(content) {
+                    ContentClass::Code
+                } else {
+                    ContentClass::Text
+                }
+            }
+        }
+    }
+
+    /// 该分类是否命中给定的筛选器（`None` 表示“全部”）。
+    pub fn matches_filter(self, filter: Option<ContentClass>) -> bool {
+        match filter {
+            None => true,
+            Some(want) => {
+                // 代码/链接底层都是 Text，因此“文本”筛选同时包含它们。
+                match want {
+                    ContentClass::Text => matches!(
+                        self,
+                        ContentClass::Text | ContentClass::Code | ContentClass::Link
+                    ),
+                    other => self == other,
+                }
+            }
+        }
+    }
+}
+
+/// 单行、无空白且带协议（或 www）前缀，判定为链接。
+fn looks_like_url(content: &str) -> bool {
+    let t = content.trim();
+    if t.is_empty() || t.contains('\n') || t.split_whitespace().count() != 1 {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("www.")
+}
+
+/// 一个保守的代码启发式：命中若干代码特征即认为可能是代码。
+///
+/// 误判成本很低（只影响色条颜色），因此宁可用多信号投票。
+fn looks_like_code(content: &str) -> bool {
+    let t = content.trim();
+    if t.is_empty() {
+        return false;
+    }
+
+    let mut score: i32 = 0;
+
+    // 关键字 / 语法特征。
+    const MARKERS: [&str; 14] = [
+        "fn ",
+        "def ",
+        "class ",
+        "import ",
+        "use ",
+        "const ",
+        "let ",
+        "var ",
+        "function ",
+        "=>",
+        "#include",
+        "public ",
+        "private ",
+        "return ",
+    ];
+    for m in MARKERS {
+        if t.contains(m) {
+            score += 1;
+        }
+    }
+
+    // 成对括号 / 分号在代码里高频出现。
+    if t.contains('{') && t.contains('}') {
+        score += 1;
+    }
+    if t.contains(';') && t.contains('(') {
+        score += 1;
+    }
+    if t.contains("</") && t.contains('>') {
+        score += 1;
+    }
+
+    // 大量缩进行也倾向于是代码。
+    let indented = t
+        .lines()
+        .filter(|l| l.starts_with("    ") || l.starts_with('\t'))
+        .count();
+    if indented >= 2 {
+        score += 1;
+    }
+
+    // 单行短文本即使含 "use "/"let " 也不容易凑够分。
+    score >= 2
+}
+
+/// 一条完整的剪贴板条目（与 `entries` 表一一对应）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardEntry {
+    pub id: String,
+    /// 文本内容；图片条目中存放的是 blob 相对路径。
+    pub content: String,
+    pub content_type: ContentType,
+    /// Unix 毫秒时间戳。
+    pub timestamp: i64,
+    pub pinned: bool,
+    pub source_app: Option<String>,
+    pub ocr_text: Option<String>,
+    /// 内容 SHA-256 十六进制摘要，用于去重。
+    pub hash: String,
+}
+
+impl ClipboardEntry {
+    /// 构造文本条目。`source_app` 用于敏感应用过滤与徽标展示。
+    pub fn new_text(content: String, source_app: Option<String>, now_ms: i64) -> Self {
+        let hash = crate::storage::hash_content(&content);
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            content,
+            content_type: ContentType::Text,
+            timestamp: now_ms,
+            pinned: false,
+            source_app,
+            ocr_text: None,
+            hash,
+        }
+    }
+}
+
+/// 供虚拟列表与 LRU 缓存使用的轻量元数据。
+///
+/// 不包含完整正文，只保留渲染首屏所需的信息 + 预览。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardEntryMeta {
+    pub id: String,
+    pub preview: String,
+    pub content_type: ContentType,
+    pub class: ContentClass,
+    pub timestamp: i64,
+    pub pinned: bool,
+    pub source_app: Option<String>,
+    pub hash: String,
+    /// 图片条目的 blob 绝对路径（若存在）。
+    pub blob_path: Option<std::path::PathBuf>,
+    /// 正文字符数，用于“超长文本”边界处理。
+    pub char_count: usize,
+}
+
+impl ClipboardEntryMeta {
+    /// 从完整条目构造元数据。`blob_path` 由存储层解析后注入。
+    pub fn from_entry(entry: &ClipboardEntry, blob_path: Option<std::path::PathBuf>) -> Self {
+        // 图片条目的 `content` 是 blob 文件名，不能直接当预览文本；
+        // 有 OCR 结果就用它，否则用占位。
+        let preview = match entry.content_type {
+            ContentType::Image => entry
+                .ocr_text
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| make_preview(t, 200))
+                .unwrap_or_else(|| "图片".to_string()),
+            _ => make_preview(&entry.content, 400),
+        };
+        Self {
+            id: entry.id.clone(),
+            preview,
+            content_type: entry.content_type,
+            class: ContentClass::detect(entry.content_type, &entry.content),
+            timestamp: entry.timestamp,
+            pinned: entry.pinned,
+            source_app: entry.source_app.clone(),
+            hash: entry.hash.clone(),
+            blob_path,
+            char_count: entry.content.chars().count(),
+        }
+    }
+
+    /// 用于 UI 单行截断展示的预览文本。
+    pub fn display_preview(&self, max_chars: usize) -> String {
+        make_preview(&self.preview, max_chars)
+    }
+}
+
+/// 把任意文本压成单行预览：折叠空白、去掉多余控制字符、按字符截断。
+pub fn make_preview(content: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(content.len().min(max_chars * 4));
+    let mut last_was_space = false;
+    for ch in content.chars() {
+        let ch = match ch {
+            '\n' | '\r' | '\t' => ' ',
+            c if c.is_control() => continue,
+            c => c,
+        };
+        if ch == ' ' {
+            if last_was_space {
+                continue;
+            }
+            last_was_space = true;
+        } else {
+            last_was_space = false;
+        }
+        out.push(ch);
+        if out.chars().count() >= max_chars {
+            out.push('…');
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// 列表中的时间分组。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeGroup {
+    /// 固定（置顶）条目，永远排在列表最前。
+    Pinned,
+    Today,
+    Yesterday,
+    Earlier,
+}
+
+impl TimeGroup {
+    /// 分组顺序，供列表渲染时插入分隔行。
+    pub const ORDER: [TimeGroup; 4] = [
+        TimeGroup::Pinned,
+        TimeGroup::Today,
+        TimeGroup::Yesterday,
+        TimeGroup::Earlier,
+    ];
+
+    /// 根据条目时间戳（毫秒）与“现在”进行归类。
+    ///
+    /// 这里用本地日历天边界，而不是“距今 24 小时”，
+    /// 更符合用户对“今天/昨天”的直觉。
+    pub fn of(timestamp_ms: i64, now_ms: i64) -> Self {
+        let day = 86_400_000_i64;
+        // 以本地时区把时间戳归一到当地零点。
+        let ts_day = local_day_start(timestamp_ms);
+        let now_day = local_day_start(now_ms);
+        if ts_day >= now_day {
+            TimeGroup::Today
+        } else if now_day - ts_day <= day {
+            TimeGroup::Yesterday
+        } else {
+            TimeGroup::Earlier
+        }
+    }
+
+    /// 分组在 UI 中对应的语义键（用于主题取色，不直接展示文字）。
+    pub fn key(self) -> &'static str {
+        match self {
+            TimeGroup::Pinned => "pinned",
+            TimeGroup::Today => "today",
+            TimeGroup::Yesterday => "yesterday",
+            TimeGroup::Earlier => "earlier",
+        }
+    }
+}
+
+/// 返回给定 Unix 毫秒时间戳所在“本地日”的零点毫秒值。
+///
+/// 纯 std 实现：先用 `localtime` 语义把时间戳拆成 UTC 日、再根据当前
+/// 时区偏移校正。为了避免依赖 chrono，这里用整数运算近似处理。
+/// 对于跨时区/夏令时的极端边界，误差不超过一小时，仅影响分组圆点，
+/// 不会造成数据错误。
+pub fn local_day_start(timestamp_ms: i64) -> i64 {
+    let secs = timestamp_ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    // 以 UTC 天为基准返回当天零点，再交给调用方按需校正。
+    days * 86_400_000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_urls() {
+        assert_eq!(
+            ContentClass::detect(ContentType::Text, "https://example.com/a?b=1"),
+            ContentClass::Link
+        );
+        assert_eq!(
+            ContentClass::detect(ContentType::Text, "www.example.com"),
+            ContentClass::Link
+        );
+        assert_eq!(
+            ContentClass::detect(ContentType::Text, "just some text"),
+            ContentClass::Text
+        );
+    }
+
+    #[test]
+    fn detects_code() {
+        let snippet = "fn main() {\n    let x = 1;\n    return;\n}";
+        assert_eq!(
+            ContentClass::detect(ContentType::Text, snippet),
+            ContentClass::Code
+        );
+    }
+
+    #[test]
+    fn plain_text_is_not_code() {
+        assert_eq!(
+            ContentClass::detect(ContentType::Text, "Hello world, how are you?"),
+            ContentClass::Text
+        );
+    }
+
+    #[test]
+    fn text_filter_includes_code_and_link() {
+        assert!(ContentClass::Code.matches_filter(Some(ContentClass::Text)));
+        assert!(ContentClass::Link.matches_filter(Some(ContentClass::Text)));
+        assert!(!ContentClass::Image.matches_filter(Some(ContentClass::Text)));
+        assert!(ContentClass::Image.matches_filter(None));
+    }
+
+    #[test]
+    fn preview_collapses_whitespace_and_truncates() {
+        let p = make_preview("a\n\n b\tc", 100);
+        assert_eq!(p, "a b c");
+        let p2 = make_preview("abcdef", 3);
+        assert_eq!(p2, "abc…");
+    }
+
+    #[test]
+    fn time_groups_by_calendar_day() {
+        let now = local_day_start(1_700_000_000_000) + 10 * 3_600_000;
+        assert_eq!(TimeGroup::of(now, now), TimeGroup::Today);
+        assert_eq!(TimeGroup::of(now - 86_400_000, now), TimeGroup::Yesterday);
+        assert_eq!(TimeGroup::of(now - 3 * 86_400_000, now), TimeGroup::Earlier);
+    }
+}

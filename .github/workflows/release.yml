@@ -64,7 +64,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config cmake \
             libasound2-dev libfontconfig-dev libwayland-dev \
-            libxkbcommon-x11-dev libssl-dev libzstd-dev libvulkan-dev
+            libxkbcommon-x11-dev libssl-dev libzstd-dev libvulkan-dev \
+            libglib2.0-dev libgtk-3-dev libgdk-pixbuf-2.0-dev \
+            libatk1.0-dev libcairo2-dev libpango1.0-dev libxdo-dev
 
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable

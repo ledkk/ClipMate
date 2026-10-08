@@ -201,6 +201,18 @@ scripts/package-macos.sh --zip      # 额外生成 dist/ClipMate-<版本>.zip
 scripts/package-linux.sh            # dist/ClipMate-<版本>-linux-<arch>.tar.gz
 ```
 
+构建需要 GTK3 / GLib 等系统开发库（Linux 托盘由 `tray-icon` 提供，底层依赖 GTK）：
+
+```sh
+sudo apt-get install -y build-essential pkg-config cmake \
+  libasound2-dev libfontconfig-dev libwayland-dev libxkbcommon-x11-dev \
+  libssl-dev libzstd-dev libvulkan-dev \
+  libglib2.0-dev libgtk-3-dev libgdk-pixbuf-2.0-dev \
+  libatk1.0-dev libcairo2-dev libpango1.0-dev libxdo-dev
+```
+
+运行时还需要 `libayatana-appindicator3-1`（或 `libappindicator3-1`）才能显示托盘图标。
+
 ### 跨平台入口
 
 ```sh

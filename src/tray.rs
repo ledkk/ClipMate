@@ -60,15 +60,13 @@ impl Tray {
         ])
         .context("构建托盘菜单失败")?;
 
-        let mut builder = TrayIconBuilder::new()
+        let builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip("ClipMate")
             .with_icon(tray_icon()?);
         // macOS：把单色图标标记为 template，随菜单栏明暗自动适配。
         #[cfg(target_os = "macos")]
-        {
-            builder = builder.with_icon_as_template(true);
-        }
+        let builder = builder.with_icon_as_template(true);
         let tray = builder.build().context("创建托盘图标失败")?;
 
         Ok(Self {

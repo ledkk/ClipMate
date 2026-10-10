@@ -477,21 +477,27 @@ impl ClipMate {
         }
     }
 
-    /// 立即展开某行（若可展开）。同一时刻只展开一行。
+    /// 按悬停/选中的目标行同步展开态：目标可展开则展开它，否则收起当前预览。
     ///
     /// 展开会改变行高，进而推动其它行。若被收起的旧展开行在目标行**上方**，
     /// 目标行会被上移；这里用滚动补偿抵消这段位移，让光标下的行保持不动，
     /// 避免“收起 → 目标行移走 → 又重新悬停旧行”的反复横跳。
-    fn expand_row(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.mode != ViewMode::Main || !self.is_row_expandable(index) {
+    fn sync_expanded_to(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.mode != ViewMode::Main {
             return;
         }
-        if self.expanded_row == Some(index) {
+        // 目标行需要预览则展开，否则（短文本 / 代码 / 链接）收起旧预览。
+        let target = if self.is_row_expandable(index) {
+            Some(index)
+        } else {
+            None
+        };
+        if self.expanded_row == target {
             return;
         }
         let old = self.expanded_row;
         let old_extra = old.and_then(|o| self.row_extra_height(o));
-        self.expanded_row = Some(index);
+        self.expanded_row = target;
         // 切换条目时重置预览滚动位置。
         self.preview_scroll.set_offset(point(px(0.0), px(0.0)));
         self.apply_row_sizes();
@@ -502,7 +508,6 @@ impl ClipMate {
         {
             self.nudge_scroll(-extra);
         }
-        self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -1093,7 +1098,7 @@ impl ClipMate {
                             cx.background_executor().timer(HOVER_EXPAND_DELAY).await;
                             let _ = this.update(cx, |this, cx| {
                                 if this.hover_gen == token && this.hovered_row == Some(index) {
-                                    this.expand_row(index, cx);
+                                    this.sync_expanded_to(index, cx);
                                 }
                             });
                         })
@@ -1101,19 +1106,31 @@ impl ClipMate {
                         cx.notify();
                         return;
                     }
-                    // 只清除“正是本行”的悬停标记；收起统一交给列表容器的
-                    // on_hover(false)，这样行与行之间移动不会触发列表重排。
+                    // 只清除“正是本行”的悬停标记；立即收起/展开统一由目标行的
+                    // 延迟逻辑处理，行与行之间移动不会触发列表重排。
                     if this.hovered_row == Some(index) {
                         this.hovered_row = None;
+                        // 延迟后若仍未悬停到任何条目（例如停在分组分隔行或空隙），
+                        // 则收起预览。若期间进入了别的行，代数计数会取消这次收起。
+                        let token = this.hover_gen;
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(HOVER_EXPAND_DELAY).await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.hover_gen == token && this.hovered_row.is_none() {
+                                    this.collapse_expanded(cx);
+                                }
+                            });
+                        })
+                        .detach();
                         cx.notify();
                     }
                 }))
-                // 右键先选中并展开该行，再弹出菜单。
+                // 右键先选中并按目标行同步展开态，再弹出菜单。
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, _event, _window, cx| {
                         this.selected_row = Some(index);
-                        this.expand_row(index, cx);
+                        this.sync_expanded_to(index, cx);
                         cx.notify();
                     }),
                 )
@@ -1228,6 +1245,10 @@ impl Render for ClipMate {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
 
+        // 以窗口的实时修饰键为准：即使修饰键事件丢失，下一次渲染也会把交互态
+        // 纠正回来，避免预览卡在“可交互”状态而拦截/影响列表的鼠标事件。
+        self.alt_held = window.modifiers().alt;
+
         let body: AnyElement = match self.mode {
             ViewMode::Main => self.render_main(cx),
             ViewMode::Settings => self.render_settings(window, cx),
@@ -1255,19 +1276,9 @@ impl Render for ClipMate {
             .on_action(cx.listener(Self::on_preview_page_down))
             .on_action(cx.listener(Self::on_preview_top))
             .on_action(cx.listener(Self::on_preview_bottom))
-            // 监听 ⌥ 的按下/释放：按住时预览可交互（接收滚轮 / 键盘）。
+            // 修饰键变化会改变预览的交互态；重渲染即可（render 读取实时修饰键）。
             .on_modifiers_changed(cx.listener(
-                |this, event: &ModifiersChangedEvent, _window, cx| {
-                    let held = event.modifiers.alt;
-                    if this.alt_held == held {
-                        return;
-                    }
-                    this.alt_held = held;
-                    // 松开 ⌥ 时，若光标已不在展开行上，则收起预览。
-                    if !held && this.expanded_row.is_some() && this.hovered_row != this.expanded_row
-                    {
-                        this.expanded_row = None;
-                    }
+                |_this, _event: &ModifiersChangedEvent, _window, cx| {
                     cx.notify();
                 },
             ))

@@ -307,8 +307,9 @@ fn markdown_body(
     text_view_body(text.unwrap_or_default(), body_h, interactive, scroll, cx)
 }
 
-/// 在固定高度的容器里渲染一个 `TextView`。聚焦时可纵向滚动 / 可选择，
-/// 并由调用方提供的 [`ScrollHandle`] 记录滚动位置（供键盘滚动）。
+/// 在固定高度的容器里渲染一个 `TextView`。按住 ⌥（`interactive`）时可纵向滚动 /
+/// 可选择，并由调用方提供的 [`ScrollHandle`] 记录滚动位置；否则是一个普通的
+/// 裁剪容器——**不创建任何滚动元素/状态**，避免残留的滚动命中盒拦截列表的鼠标事件。
 fn text_view_body(
     md: SharedString,
     body_h: f32,
@@ -317,31 +318,37 @@ fn text_view_body(
     cx: &App,
 ) -> AnyElement {
     let colors = cx.theme().colors;
-    let mut wrapper = div()
-        .id("clipmate-preview-scroll")
+    let card = div()
         .w_full()
         .h_full()
         .rounded(px(6.0))
         .bg(colors.muted.opacity(0.3))
         .p_2();
-    wrapper = if interactive {
-        wrapper.overflow_y_scroll().track_scroll(scroll)
-    } else {
-        wrapper.overflow_hidden()
-    };
-    div()
-        .w_full()
-        .h(px(body_h))
-        .child(
-            wrapper.child(
+
+    let body: AnyElement = if interactive {
+        card.id("clipmate-preview-scroll")
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .child(
                 TextView::markdown("clipmate-preview-md", md)
                     .w_full()
                     .text_sm()
-                    .selectable(interactive)
+                    .selectable(true)
                     .scrollable(false),
-            ),
-        )
-        .into_any_element()
+            )
+            .into_any_element()
+    } else {
+        card.overflow_hidden()
+            .child(
+                TextView::markdown("clipmate-preview-md", md)
+                    .w_full()
+                    .text_sm()
+                    .selectable(false),
+            )
+            .into_any_element()
+    };
+
+    div().w_full().h(px(body_h)).child(body).into_any_element()
 }
 
 /// 把纯文本转义为“无 Markdown 语义”的 Markdown，并保留换行（硬换行）。

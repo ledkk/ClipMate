@@ -4,7 +4,10 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     rc::Rc,
-    sync::{Arc, mpsc::Receiver},
+    sync::{
+        Arc,
+        mpsc::{Receiver, Sender},
+    },
     time::{Duration, Instant},
 };
 
@@ -36,6 +39,7 @@ use crate::ui::{
     CORNER_RADIUS, HOVER_EXPAND_DELAY, SEARCH_BAR_HEIGHT, STATUS_BAR_HEIGHT, expanded_body_height,
     item_base_height, row_heights,
 };
+use crate::update::{self, UpdateEvent};
 
 /// 启动时一次性载入内存索引的最大条目数。
 const INDEX_LOAD_LIMIT: usize = 10_000;
@@ -105,6 +109,10 @@ pub struct ClipMate {
     /// 捕获线程句柄与事件通道。
     capture: Option<CaptureHandle>,
     capture_rx: Receiver<CaptureEvent>,
+    /// 「检查更新」后台线程的事件通道与进行中标志。
+    update_tx: Sender<UpdateEvent>,
+    update_rx: Receiver<UpdateEvent>,
+    updating: bool,
     pub(crate) hotkeys: Option<Hotkeys>,
     tray: Option<Tray>,
     tray_attempted: bool,
@@ -172,6 +180,9 @@ impl ClipMate {
         let (tx, capture_rx) = std::sync::mpsc::channel();
         let capture = CaptureHandle::spawn(CaptureConfig::from_app_config(&config), tx).ok();
 
+        // 检查更新的事件通道（仅在用户主动点「检查更新」时使用）。
+        let (update_tx, update_rx) = std::sync::mpsc::channel();
+
         // 预热内存索引。
         let mut index = SearchIndex::new();
         let metas = store
@@ -201,6 +212,9 @@ impl ClipMate {
             expand_text_cache: RefCell::new(None),
             capture,
             capture_rx,
+            update_tx,
+            update_rx,
+            updating: false,
             hotkeys,
             tray: None,
             tray_attempted: false,
@@ -263,6 +277,21 @@ impl ClipMate {
             changed = true;
         }
 
+        // 2) 检查更新线程的事件。
+        while let Ok(event) = self.update_rx.try_recv() {
+            match event {
+                UpdateEvent::Info(msg) => log_line(&format!("[update] {msg}")),
+                UpdateEvent::Failed(msg) => log_line(&format!("[update] 失败: {msg}")),
+                UpdateEvent::Installed => {
+                    self.updating = false;
+                    log_line("[update] 已安装新版本，正在重启…");
+                    cx.quit();
+                    return;
+                }
+                UpdateEvent::Finished => self.updating = false,
+            }
+        }
+
         // 2) 全局热键。
         let toggled = self
             .hotkeys
@@ -301,10 +330,19 @@ impl ClipMate {
             TrayCommand::ToggleShow => self.toggle_panel(cx),
             TrayCommand::OpenSettings => self.open_settings(cx),
             TrayCommand::OpenDataDir => open_data_dir(),
-            TrayCommand::CheckUpdates => log_line("检查更新：当前已是最新版本"),
+            TrayCommand::CheckUpdates => self.check_updates(),
             TrayCommand::About => log_line("ClipMate 0.1.0 — 本地剪贴板历史管理器"),
             TrayCommand::Quit => cx.quit(),
         }
+    }
+
+    /// 发起一次「检查更新」（在后台线程查询 GitHub Releases 并安装）。
+    fn check_updates(&mut self) {
+        if self.updating {
+            return;
+        }
+        self.updating = true;
+        update::spawn(self.update_tx.clone());
     }
 
     /// 把一次捕获转换为条目并落库/入索引。

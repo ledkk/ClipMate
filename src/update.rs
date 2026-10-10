@@ -1,0 +1,583 @@
+//! 检查更新：从 GitHub Releases 检索当前平台的新版本，下载并安装。
+//!
+//! 设计取舍：
+//! - **仅用户主动触发**（托盘菜单「检查更新」），不做后台轮询，最大限度减少网络。
+//! - 网络通过系统 `curl` 完成（macOS / Linux 自带），避免引入 HTTP/TLS 依赖；
+//!   `curl` 会自动读取 `HTTPS_PROXY` 等环境变量。
+//! - 安装按平台处理：macOS 覆盖 `.app` 后重启；Linux 覆盖可执行文件后重启。
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::Sender;
+
+use anyhow::{Context, Result, anyhow};
+use serde_json::Value;
+
+/// 对应 GitHub 仓库（owner/repo）。
+pub const REPO: &str = "ledkk/ClipMate";
+
+/// 当前版本（取自 `Cargo.toml`）。
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 当前平台的资产标识（与打包脚本中的目标三元组后缀一致）。
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const PLATFORM_KEY: &str = "aarch64-apple-darwin";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub const PLATFORM_KEY: &str = "x86_64-apple-darwin";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const PLATFORM_KEY: &str = "linux-x86_64";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub const PLATFORM_KEY: &str = "linux-aarch64";
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub const PLATFORM_KEY: &str = "windows-x86_64";
+#[cfg(not(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "windows", target_arch = "x86_64"),
+)))]
+pub const PLATFORM_KEY: &str = "";
+
+/// 后台更新流程向前台发送的事件。
+#[derive(Debug, Clone)]
+pub enum UpdateEvent {
+    /// 用户可见的进度信息。
+    Info(String),
+    /// 已安装新版本，调用方应退出以便重启。
+    Installed,
+    /// 失败信息。
+    Failed(String),
+    /// 流程结束（无论成功与否）。
+    Finished,
+}
+
+/// 一个 release 资产。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asset {
+    pub name: String,
+    pub url: String,
+}
+
+/// 一个 release。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub tag: String,
+    pub assets: Vec<Asset>,
+}
+
+/// 解析版本号（去掉可选的 `v` 前缀，忽略 `-pre`/`+build` 后缀）。
+fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+    let core = v.trim().trim_start_matches('v');
+    let core = core.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// 远端版本是否比当前版本更新。
+pub fn is_newer(remote: &str, current: &str) -> bool {
+    match (parse_version(remote), parse_version(current)) {
+        (Some(r), Some(c)) => r > c,
+        _ => false,
+    }
+}
+
+/// 从资产列表中挑选当前平台的安装包（优先可自动安装的归档格式）。
+pub fn select_asset(assets: &[Asset]) -> Option<&Asset> {
+    if PLATFORM_KEY.is_empty() {
+        return None;
+    }
+    let preferred: &[&str] = if cfg!(target_os = "macos") {
+        &[".zip", ".dmg"]
+    } else {
+        &[".tar.gz", ".zip"]
+    };
+    for ext in preferred {
+        if let Some(asset) = assets
+            .iter()
+            .find(|a| a.name.contains(PLATFORM_KEY) && a.name.ends_with(ext))
+        {
+            return Some(asset);
+        }
+    }
+    assets.iter().find(|a| a.name.contains(PLATFORM_KEY))
+}
+
+/// 在后台线程执行「检查 → 下载 → 安装」，并通过 `tx` 汇报进度。
+pub fn spawn(tx: Sender<UpdateEvent>) {
+    std::thread::spawn(move || {
+        if let Err(err) = run(&tx) {
+            let msg = format!("{err:#}");
+            notify("ClipMate 更新失败", &msg);
+            let _ = tx.send(UpdateEvent::Failed(msg));
+        }
+        let _ = tx.send(UpdateEvent::Finished);
+    });
+}
+
+fn run(tx: &Sender<UpdateEvent>) -> Result<()> {
+    let _ = tx.send(UpdateEvent::Info("正在检查更新…".to_string()));
+    let agent = http_agent();
+    let release = fetch_latest(&agent)?;
+
+    if !is_newer(&release.tag, CURRENT_VERSION) {
+        let msg = format!("当前已是最新版本（v{CURRENT_VERSION}）");
+        notify("ClipMate", &msg);
+        let _ = tx.send(UpdateEvent::Info(msg));
+        return Ok(());
+    }
+
+    let asset = select_asset(&release.assets)
+        .ok_or_else(|| {
+            anyhow!(
+                "release {} 未提供当前平台（{PLATFORM_KEY}）的安装包",
+                release.tag
+            )
+        })?
+        .clone();
+    let _ = tx.send(UpdateEvent::Info(format!(
+        "发现新版本 {}，正在下载 {}…",
+        release.tag, asset.name
+    )));
+
+    let dir = temp_dir()?;
+    let file = dir.join(&asset.name);
+    download(&agent, &asset.url, &file)?;
+
+    let _ = tx.send(UpdateEvent::Info("下载完成，正在安装…".to_string()));
+    install(&file, &asset.name)?;
+
+    notify(
+        "ClipMate 已更新",
+        &format!("已安装 {}，正在重启…", release.tag),
+    );
+    let _ = tx.send(UpdateEvent::Installed);
+    Ok(())
+}
+
+/// 构建 HTTP 客户端：遵循 `HTTPS_PROXY` 等代理环境变量，并设置 UA 与超时。
+fn http_agent() -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new()
+        .user_agent("ClipMate")
+        .timeout(std::time::Duration::from_secs(120));
+    if let Some(proxy) = proxy_from_env()
+        && let Ok(proxy) = ureq::Proxy::new(&proxy)
+    {
+        builder = builder.proxy(proxy);
+    }
+    builder.build()
+}
+
+/// 从常见的代理环境变量中取一个（GitHub 在部分网络下需要代理）。
+fn proxy_from_env() -> Option<String> {
+    const KEYS: [&str; 6] = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ];
+    KEYS.iter()
+        .find_map(|k| std::env::var(k).ok())
+        .filter(|v| !v.trim().is_empty())
+}
+
+/// 私有仓库需要的 GitHub token（可选，取自环境变量）。
+fn auth_header() -> Option<String> {
+    std::env::var("CLIPMATE_GITHUB_TOKEN")
+        .or_else(|_| std::env::var("GITHUB_TOKEN"))
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| format!("Bearer {}", t.trim()))
+}
+
+/// 请求 GitHub 的 latest release。
+fn fetch_latest(agent: &ureq::Agent) -> Result<Release> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let mut request = agent.get(&url).set("Accept", "application/vnd.github+json");
+    if let Some(auth) = auth_header() {
+        request = request.set("Authorization", &auth);
+    }
+    let response = request.call().map_err(|err| match err {
+        ureq::Error::Status(404, _) => {
+            anyhow!("未找到 release：仓库可能为私有，可设置 CLIPMATE_GITHUB_TOKEN 后重试")
+        }
+        ureq::Error::Status(code, _) => anyhow!("GitHub 返回状态码 {code}"),
+        other => anyhow!("请求失败: {other}"),
+    })?;
+
+    let value: Value = response.into_json().context("解析 release JSON 失败")?;
+
+    let tag = value
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("release 缺少 tag_name 字段"))?
+        .to_string();
+
+    let assets = value
+        .get("assets")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    let name = a.get("name")?.as_str()?.to_string();
+                    // 用 API 资产地址（私有仓库的 `browser_download_url` 会 404）。
+                    let url = a.get("url")?.as_str()?.to_string();
+                    Some(Asset { name, url })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(Release { tag, assets })
+}
+
+/// 下载资产到本地文件（流式写入，避免整包驻留内存）。
+fn download(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<()> {
+    let mut request = agent
+        .get(url)
+        // 资产 API 需要该 Accept 才会返回二进制内容（并跟随重定向到 CDN）。
+        .set("Accept", "application/octet-stream");
+    if let Some(auth) = auth_header() {
+        request = request.set("Authorization", &auth);
+    }
+    let response = request.call().map_err(|err| anyhow!("下载失败: {err}"))?;
+
+    let mut reader = response.into_reader();
+    let mut file =
+        std::fs::File::create(dest).with_context(|| format!("创建文件失败: {}", dest.display()))?;
+    std::io::copy(&mut reader, &mut file).context("写入下载内容失败")?;
+    Ok(())
+}
+
+fn temp_dir() -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("clipmate-update-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("创建临时目录失败: {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// 按平台安装下载好的包。
+fn install(file: &Path, name: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        install_macos(file, name)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = name;
+        install_linux(file)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (file, name);
+        anyhow::bail!("当前平台不支持自动安装，请手动更新")
+    }
+}
+
+/// macOS：解压 `.zip` 覆盖当前 `.app`；`.dmg` 则打开让用户安装。
+#[cfg(target_os = "macos")]
+fn install_macos(file: &Path, name: &str) -> Result<()> {
+    if name.ends_with(".dmg") {
+        Command::new("open")
+            .arg(file)
+            .status()
+            .context("打开 DMG 失败")?;
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe().context("获取当前可执行文件路径失败")?;
+    let bundle = exe
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|e| e == "app"))
+        .ok_or_else(|| anyhow!("当前不是以 .app 方式运行，无法自动覆盖，请手动更新"))?
+        .to_path_buf();
+
+    let dir = temp_dir()?;
+    extract_zip(file, &dir)?;
+    let new_app = find_dir_with_ext(&dir, "app").ok_or_else(|| anyhow!("更新包内未找到 .app"))?;
+
+    // 用「移到备份 → 移入新包」的方式替换当前 bundle（运行中的 bundle 也可替换）。
+    replace_bundle(&bundle, &new_app)?;
+
+    // 稍后重启：先让旧实例退出，再打开新版本，避免托盘/热键冲突。
+    let cmd = format!(
+        "sleep 1; open -n {}",
+        shell_quote(&bundle.to_string_lossy())
+    );
+    let _ = Command::new("sh").args(["-c", &cmd]).spawn();
+    Ok(())
+}
+
+/// Linux：解压 `.tar.gz`，用新二进制覆盖当前可执行文件。
+#[cfg(target_os = "linux")]
+fn install_linux(file: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let exe = std::env::current_exe().context("获取当前可执行文件路径失败")?;
+    let dir = temp_dir()?;
+    extract_tar_gz(file, &dir)?;
+    let bin = find_file(&dir, "clipmate").ok_or_else(|| anyhow!("更新包内未找到可执行文件"))?;
+
+    let staged = exe.with_extension("new");
+    std::fs::copy(&bin, &staged).context("写入新可执行文件失败")?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::rename(&staged, &exe).context("替换可执行文件失败")?;
+
+    let cmd = format!(
+        "sleep 1; nohup {} >/dev/null 2>&1 &",
+        shell_quote(&exe.to_string_lossy())
+    );
+    let _ = Command::new("sh").args(["-c", &cmd]).spawn();
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn find_dir_with_ext(dir: &Path, ext: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && path.extension().is_some_and(|e| e == ext) {
+            return Some(path);
+        }
+    }
+    // 有些归档会多一层目录。
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir()
+            && let Some(found) = find_dir_with_ext(&path, ext)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_file() && path.file_name().is_some_and(|n| n == name) {
+            return Some(path);
+        }
+        if path.is_dir()
+            && let Some(found) = find_file(&path, name)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// macOS：用纯 Rust 解压 zip 到目标目录。
+#[cfg(target_os = "macos")]
+fn extract_zip(zip_path: &Path, dest: &Path) -> Result<()> {
+    let file = std::fs::File::open(zip_path).context("打开更新包失败")?;
+    let mut archive = zip::ZipArchive::new(file).context("读取 zip 失败")?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).context("读取 zip 条目失败")?;
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let out = dest.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out)?;
+        } else {
+            if let Some(parent) = out.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut writer = std::fs::File::create(&out)?;
+            std::io::copy(&mut entry, &mut writer)?;
+            if let Some(mode) = entry.unix_mode() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// macOS：替换应用 bundle（先备份旧的，再移入新的；跨卷时回退为递归复制）。
+#[cfg(target_os = "macos")]
+fn replace_bundle(bundle: &Path, new_app: &Path) -> Result<()> {
+    let backup = bundle.with_extension("app.old");
+    let _ = std::fs::remove_dir_all(&backup);
+    std::fs::rename(bundle, &backup)
+        .with_context(|| format!("移动当前应用失败（可能没有写权限）: {}", bundle.display()))?;
+    let result = std::fs::rename(new_app, bundle).or_else(|_| copy_dir_all(new_app, bundle));
+    match result {
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(&backup);
+            Ok(())
+        }
+        Err(err) => {
+            // 回滚到旧版本。
+            let _ = std::fs::remove_dir_all(bundle);
+            let _ = std::fs::rename(&backup, bundle);
+            Err(err).context("替换应用失败")
+        }
+    }
+}
+
+/// macOS：递归复制目录（保留权限与符号链接）。
+#[cfg(target_os = "macos")]
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            copy_dir_all(&from, &to)?;
+        } else if ty.is_symlink() {
+            let target = std::fs::read_link(&from)?;
+            let _ = std::fs::remove_file(&to);
+            std::os::unix::fs::symlink(target, &to)?;
+        } else {
+            std::fs::copy(&from, &to)?;
+            if let Ok(meta) = entry.metadata() {
+                let _ = std::fs::set_permissions(
+                    &to,
+                    std::fs::Permissions::from_mode(meta.permissions().mode()),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Linux：用纯 Rust 解压 `.tar.gz` 到目标目录。
+#[cfg(target_os = "linux")]
+fn extract_tar_gz(tar_path: &Path, dest: &Path) -> Result<()> {
+    let file = std::fs::File::open(tar_path).context("打开更新包失败")?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+    archive.unpack(dest).context("解压 tar.gz 失败")?;
+    Ok(())
+}
+
+/// 发送一条系统通知（尽力而为，失败不影响主流程）。
+pub fn notify(title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "display notification {} with title {}",
+            applescript_string(body),
+            applescript_string(title)
+        );
+        let _ = Command::new("osascript").args(["-e", &script]).status();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("notify-send").args([title, body]).status();
+    }
+    let _ = (title, body);
+}
+
+#[cfg(target_os = "macos")]
+fn applescript_string(s: &str) -> String {
+    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+/// 简单的 shell 单引号转义。
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_versions() {
+        assert_eq!(parse_version("v0.1.2"), Some((0, 1, 2)));
+        assert_eq!(parse_version("1.2.3"), Some((1, 2, 3)));
+        assert_eq!(parse_version("v1.2"), Some((1, 2, 0)));
+        assert_eq!(parse_version("v2.0.0-beta.1"), Some((2, 0, 0)));
+        assert_eq!(parse_version("not-a-version"), None);
+    }
+
+    #[test]
+    fn compares_versions() {
+        assert!(is_newer("v0.2.0", "0.1.0"));
+        assert!(is_newer("v0.1.1", "0.1.0"));
+        assert!(!is_newer("v0.1.0", "0.1.0"));
+        assert!(!is_newer("v0.0.9", "0.1.0"));
+    }
+
+    #[test]
+    fn selects_platform_asset() {
+        let assets = vec![
+            Asset {
+                name: "ClipMate-0.2.0-aarch64-apple-darwin.dmg".into(),
+                url: "a".into(),
+            },
+            Asset {
+                name: "ClipMate-0.2.0-aarch64-apple-darwin.zip".into(),
+                url: "b".into(),
+            },
+            Asset {
+                name: "ClipMate-0.2.0-x86_64-apple-darwin.zip".into(),
+                url: "c".into(),
+            },
+            Asset {
+                name: "ClipMate-0.2.0-linux-x86_64.tar.gz".into(),
+                url: "d".into(),
+            },
+        ];
+        let picked = select_asset(&assets).expect("应在当前平台选出资产");
+        // 选中的资产必须包含当前平台标识。
+        assert!(picked.name.contains(PLATFORM_KEY));
+        #[cfg(target_os = "macos")]
+        assert!(picked.name.ends_with(".zip"));
+    }
+
+    /// 手动网络验证（默认忽略）。
+    ///
+    /// GITHUB_TOKEN=... HTTPS_PROXY=... cargo test -- --ignored fetch_latest_network --nocapture
+    #[test]
+    #[ignore = "需要网络与凭据；手动运行"]
+    fn fetch_latest_network() {
+        let release = fetch_latest(&http_agent()).expect("请求 release 失败");
+        assert!(!release.tag.is_empty());
+        assert!(!release.assets.is_empty());
+    }
+
+    /// 手动验证纯 Rust 解压：`CLIPMATE_TEST_ZIP=<更新包> cargo test -- --ignored extracts_zip_manually`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "需要本地更新包；手动运行"]
+    fn extracts_zip_manually() {
+        let Some(path) = std::env::var_os("CLIPMATE_TEST_ZIP") else {
+            return;
+        };
+        let out = std::env::temp_dir().join("clipmate-zip-extract-test");
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        extract_zip(Path::new(&path), &out).expect("解压失败");
+        assert!(find_dir_with_ext(&out, "app").is_some(), "应解出 .app");
+    }
+
+    /// 手动验证 ureq 下载：GITHUB_TOKEN=... HTTPS_PROXY=... cargo test -- --ignored downloads_asset_network
+    #[test]
+    #[ignore = "需要网络与凭据；手动运行"]
+    fn downloads_asset_network() {
+        let agent = http_agent();
+        let release = fetch_latest(&agent).expect("请求 release 失败");
+        let asset = select_asset(&release.assets)
+            .expect("未找到平台资产")
+            .clone();
+        let dir = temp_dir().unwrap();
+        let file = dir.join(&asset.name);
+        download(&agent, &asset.url, &file).expect("下载失败");
+        assert!(std::fs::metadata(&file).unwrap().len() > 1024);
+    }
+}

@@ -84,6 +84,7 @@ src/
 ├── capture.rs     独立线程轮询剪贴板：changeCount / 防抖 / 去重 / 敏感过滤 / 类型开关
 ├── hotkey.rs      global-hotkey 封装（支持运行时重注册）
 ├── tray.rs        tray-icon 封装 + 程序化图标 + 菜单
+├── update.rs     GitHub Releases 检查 / 下载 / 安装更新
 ├── paste.rs       Cmd+V 合成 + 前台应用缓存
 ├── config.rs      config.json 读写（设置数据模型）
 ├── theme.rs       Catppuccin 调色板 → 主题 token + 领域颜色映射
@@ -124,7 +125,7 @@ scripts/
 - **虚拟列表**：`v_virtual_list` 预先声明每行高度，行高由“列表密度”决定，只渲染可见范围。
 - **键位拦截**：输入组件绑定了 `↑/↓/Esc/⌘⌫`，用 `cx.intercept_keystrokes` 在绑定解析前
   拦截并派发面板动作，避免被搜索框吞键。
-- **隐私**：无任何网络请求；密码管理器来源自动跳过；应用黑名单可配置。
+- **隐私**：不做任何后台联网；仅在你主动点击「检查更新」时才访问 GitHub；密码管理器来源自动跳过；应用黑名单可配置。
 
 ---
 
@@ -260,6 +261,21 @@ git push origin v0.1.0
 > macOS 产物默认使用 ad-hoc 签名；如需 Developer ID 正式签名，可在工作流中通过
 > `SIGN_ID` 环境变量接入证书与 notarization。
 
+## 检查更新
+
+托盘菜单「检查更新」会从本仓库的 GitHub Releases 检索最新版本：
+
+- 用内置 HTTP 客户端（`ureq` + rustls）请求
+  `https://api.github.com/repos/ledkk/ClipMate/releases/latest`，与本机版本（`Cargo.toml`）比较；
+- 若更新，按当前平台挑选资产（macOS `*-<arch>-apple-darwin.zip`、Linux `*-linux-<arch>.tar.gz`）
+  流式下载；用**纯 Rust 解压**（macOS `zip`、Linux `tar` + `flate2`）后替换应用
+  （macOS 替换 `.app`、Linux 覆盖可执行文件）并重启；
+- 全程在后台线程执行，结果通过系统通知 + 日志反馈。
+
+> - 仅**用户主动触发**，不做后台轮询；客户端会遵循 `HTTPS_PROXY` 等代理环境变量。
+> - 仓库为私有（或需要鉴权）时，可设置环境变量 `CLIPMATE_GITHUB_TOKEN`（或 `GITHUB_TOKEN`）
+>   以供 API 与资产下载使用；公开仓库无需设置。
+
 ## 开发
 
 ```sh
@@ -284,6 +300,6 @@ cargo test                   # 38 个单元测试
 - 图片 OCR（macOS Vision / Windows.Media.Ocr）尚未接入；
 - 「开机自启」开关目前只持久化配置，尚未真正注册登录项；
 - 「界面语言」开关只保存选择，界面文案暂未做多语言切换；
-- 「检查更新」「关于」为占位实现；
+- 「关于」为占位实现；
 - 捕获类型开关中的「富文本」「文件路径」已建模，但当前捕获引擎只产出文本/图片；
 - 时间分组使用本地日历近似（纯 std，未引入 chrono）。

@@ -41,6 +41,9 @@ arboard = "3"
 # Image decode/encode + thumbnails
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
+# 检查更新：内置阻塞式 HTTP 客户端（rustls），不依赖系统 curl
+ureq = { version = "2", features = ["json"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # 合成 Cmd+V 粘贴到此前活动窗口。
 core-graphics = "0.23"
@@ -53,6 +56,13 @@ objc2-app-kit = { version = "0.3", features = [
     "NSRunningApplication",
     "NSApplication",
 ] }
+# 更新包解压（纯 Rust，替代 ditto）
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# 更新包解压（纯 Rust，替代 tar）
+tar = "0.4"
+flate2 = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", features = ["Win32_UI_Input_KeyboardAndMouse"] }

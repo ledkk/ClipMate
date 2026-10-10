@@ -122,6 +122,10 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-p", TogglePin, Some(CTX)),
         KeyBinding::new("cmd-backspace", DeleteSelected, Some(CTX)),
         KeyBinding::new("cmd-shift-backspace", ClearHistory, Some(CTX)),
+        KeyBinding::new("pageup", PreviewScrollPageUp, Some(CTX)),
+        KeyBinding::new("pagedown", PreviewScrollPageDown, Some(CTX)),
+        KeyBinding::new("home", PreviewScrollTop, Some(CTX)),
+        KeyBinding::new("end", PreviewScrollBottom, Some(CTX)),
         KeyBinding::new("cmd-1", QuickPaste1, Some(CTX)),
         KeyBinding::new("cmd-2", QuickPaste2, Some(CTX)),
         KeyBinding::new("cmd-3", QuickPaste3, Some(CTX)),
@@ -171,16 +175,21 @@ fn intercept_navigation_keys(cx: &mut App) {
         let mods = event.keystroke.modifiers;
         let action: Option<Box<dyn Action>> = match (
             mods.control,
-            mods.alt,
             mods.shift,
             mods.platform,
             event.keystroke.key.as_str(),
         ) {
-            (false, false, false, false, "up") => Some(Box::new(SelectPrev)),
-            (false, false, false, false, "down") => Some(Box::new(SelectNext)),
-            (false, false, false, false, "escape") => Some(Box::new(Dismiss)),
-            (false, false, false, true, "backspace") => Some(Box::new(DeleteSelected)),
-            (false, false, true, true, "backspace") => Some(Box::new(ClearHistory)),
+            // ↑/↓、PageUp/Down、Home/End：不区分是否按住 ⌥，
+            // 交由处理器根据 alt_held 决定“滚动预览”还是“移动选中”。
+            (false, false, false, "up") => Some(Box::new(SelectPrev)),
+            (false, false, false, "down") => Some(Box::new(SelectNext)),
+            (false, false, false, "pageup") => Some(Box::new(PreviewScrollPageUp)),
+            (false, false, false, "pagedown") => Some(Box::new(PreviewScrollPageDown)),
+            (false, false, false, "home") => Some(Box::new(PreviewScrollTop)),
+            (false, false, false, "end") => Some(Box::new(PreviewScrollBottom)),
+            (false, false, false, "escape") => Some(Box::new(Dismiss)),
+            (false, false, true, "backspace") => Some(Box::new(DeleteSelected)),
+            (false, true, true, "backspace") => Some(Box::new(ClearHistory)),
             _ => None,
         };
 

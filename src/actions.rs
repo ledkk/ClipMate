@@ -22,6 +22,14 @@ gpui_kit::actions!(
         DeleteSelected,
         /// 清空历史（保留固定项）。
         ClearHistory,
+        /// 预览向上翻页（按住 ⌥ 时）。
+        PreviewScrollPageUp,
+        /// 预览向下翻页（按住 ⌥ 时）。
+        PreviewScrollPageDown,
+        /// 预览跳到顶部（按住 ⌥ 时）。
+        PreviewScrollTop,
+        /// 预览跳到底部（按住 ⌥ 时）。
+        PreviewScrollBottom,
         /// 类型筛选：全部。
         FilterAll,
         /// 类型筛选：文本。

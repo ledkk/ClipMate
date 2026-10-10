@@ -259,6 +259,22 @@ impl ClipboardEntryMeta {
     pub fn display_preview(&self, max_chars: usize) -> String {
         make_preview(&self.preview, max_chars)
     }
+
+    /// 超过该字符数的纯文本才值得展开（短文本保持紧凑）。
+    pub const LONG_TEXT_CHARS: usize = 140;
+
+    /// 是否为“长文本”条目。只有纯文本类会据此可展开。
+    pub fn is_long_text(&self) -> bool {
+        self.class == ContentClass::Text && self.char_count > Self::LONG_TEXT_CHARS
+    }
+
+    /// 该条目是否支持展开预览（需求一）。
+    ///
+    /// 可展开：图片、富文本、长文本。
+    /// 保持紧凑：短文本、代码、链接、文件路径。
+    pub fn is_expandable(&self) -> bool {
+        matches!(self.class, ContentClass::Image | ContentClass::RichText) || self.is_long_text()
+    }
 }
 
 /// 把任意文本压成单行预览：折叠空白、去掉多余控制字符、按字符截断。
@@ -408,5 +424,34 @@ mod tests {
         assert_eq!(TimeGroup::of(now, now), TimeGroup::Today);
         assert_eq!(TimeGroup::of(now - 86_400_000, now), TimeGroup::Yesterday);
         assert_eq!(TimeGroup::of(now - 3 * 86_400_000, now), TimeGroup::Earlier);
+    }
+
+    #[test]
+    fn expandable_predicate_matches_spec() {
+        // 短文本：不展开。
+        let short = ClipboardEntry::new_text("hello".into(), None, 0);
+        assert!(!ClipboardEntryMeta::from_entry(&short, None).is_expandable());
+
+        // 长文本：展开。
+        let long = ClipboardEntry::new_text("x".repeat(200), None, 0);
+        assert!(ClipboardEntryMeta::from_entry(&long, None).is_expandable());
+
+        // 链接 / 代码：即便较长也保持紧凑。
+        let link =
+            ClipboardEntry::new_text(format!("https://example.com/{}", "a".repeat(200)), None, 0);
+        assert!(!ClipboardEntryMeta::from_entry(&link, None).is_expandable());
+
+        // 图片：展开。
+        let image = ClipboardEntry {
+            id: "img".into(),
+            content: "blob.png".into(),
+            content_type: ContentType::Image,
+            timestamp: 0,
+            pinned: false,
+            source_app: None,
+            ocr_text: None,
+            hash: "h".into(),
+        };
+        assert!(ClipboardEntryMeta::from_entry(&image, None).is_expandable());
     }
 }

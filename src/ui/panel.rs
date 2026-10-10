@@ -15,8 +15,9 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, ClipboardItem, Context, Entity, Focusable as _, Global,
-    Image, ImageFormat, IntoElement, MouseButton, ParentElement, Pixels, Render, ScrollStrategy,
-    SharedString, Size, Styled, Subscription, WeakEntity, Window, div, px, size,
+    Image, ImageFormat, IntoElement, ModifiersChangedEvent, MouseButton, ParentElement, Pixels,
+    Render, ScrollHandle, ScrollStrategy, SharedString, Size, Styled, Subscription, WeakEntity,
+    Window, div, point, px, size,
 };
 
 use crate::actions::*;
@@ -31,10 +32,16 @@ use crate::theme;
 use crate::tray::{Tray, TrayCommand};
 use crate::ui::list_item;
 use crate::ui::settings::SettingsSection;
-use crate::ui::{CORNER_RADIUS, SEARCH_BAR_HEIGHT, STATUS_BAR_HEIGHT, row_heights};
+use crate::ui::{
+    CORNER_RADIUS, HOVER_EXPAND_DELAY, SEARCH_BAR_HEIGHT, STATUS_BAR_HEIGHT, expanded_body_height,
+    item_base_height, row_heights,
+};
 
 /// 启动时一次性载入内存索引的最大条目数。
 const INDEX_LOAD_LIMIT: usize = 10_000;
+
+/// 预览键盘滚动的单行步长（像素）。
+const PREVIEW_LINE_STEP: f32 = 40.0;
 
 /// 当前显示的视图。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,13 +84,23 @@ pub struct ClipMate {
     /// 行高契约，供虚拟列表使用。
     row_sizes: Rc<Vec<Size<Pixels>>>,
     scroll: VirtualListScrollHandle,
+    /// 预览内容（长文本 / 富文本）的滚动句柄，供键盘滚动使用。
+    preview_scroll: ScrollHandle,
 
     selected_row: Option<usize>,
     hovered_row: Option<usize>,
+    /// 当前处于展开态的条目行（同一时刻最多一个）。
+    expanded_row: Option<usize>,
+    /// 悬停展开的代数计数，用于丢弃过期的延迟任务。
+    hover_gen: u64,
+    /// 按住 ⌥ 时预览可交互（接收滚轮 / 键盘），松开即恢复穿透。
+    alt_held: bool,
     now_ms: i64,
 
     /// 图片缩略图缓存（entry id → 已解码 Image）。
     image_cache: RefCell<HashMap<String, Arc<Image>>>,
+    /// 展开态长文本/富文本全文缓存（entry id → 内容），避免每帧读库。
+    expand_text_cache: RefCell<Option<(String, SharedString)>>,
 
     /// 捕获线程句柄与事件通道。
     capture: Option<CaptureHandle>,
@@ -132,6 +149,9 @@ impl ClipMate {
             &search,
             |this, _state, event: &InputEvent, cx| match event {
                 InputEvent::Change => {
+                    // 搜索输入会清空悬停/展开状态，避免多条目同时展开。
+                    this.hovered_row = None;
+                    this.expanded_row = None;
                     this.rebuild_rows(cx);
                     // 输入查询后默认选中第一条，方便回车直接粘贴；
                     // 重新打开面板不触发 Change，因此保持中性无选中。
@@ -170,10 +190,15 @@ impl ClipMate {
             row_h_px: Vec::new(),
             row_sizes: Rc::new(Vec::new()),
             scroll: VirtualListScrollHandle::new(),
+            preview_scroll: ScrollHandle::new(),
             selected_row: None,
             hovered_row: None,
+            expanded_row: None,
+            hover_gen: 0,
+            alt_held: false,
             now_ms: now_ms(),
             image_cache: RefCell::new(HashMap::new()),
+            expand_text_cache: RefCell::new(None),
             capture,
             capture_rx,
             hotkeys,
@@ -357,50 +382,80 @@ impl ClipMate {
         } else {
             self.index.search(&query, None, 2000)
         };
-        let (text_h, image_h, group_h) = row_heights(self.config.density);
 
-        // 记住当前选中项的 meta 下标，重建后尽量保持选中。
-        let prev_meta = self.selected_row.and_then(|r| match self.rows.get(r) {
+        // 记住当前选中/展开项的 meta 下标，重建后尽量保持。
+        let prev_selected = self.selected_row.and_then(|r| match self.rows.get(r) {
+            Some(Row::Entry(mi)) => Some(*mi),
+            _ => None,
+        });
+        let prev_expanded = self.expanded_row.and_then(|r| match self.rows.get(r) {
             Some(Row::Entry(mi)) => Some(*mi),
             _ => None,
         });
 
+        let now = self.now_ms;
         let mut rows = Vec::with_capacity(result.len() + 4);
-        let mut heights: Vec<f32> = Vec::with_capacity(result.len() + 4);
         let mut current: Option<TimeGroup> = None;
 
         for mi in result {
-            let Some((pinned, timestamp, class)) = self
-                .index
-                .meta_at(mi)
-                .map(|m| (m.pinned, m.timestamp, m.class))
+            let Some((pinned, timestamp)) = self.index.meta_at(mi).map(|m| (m.pinned, m.timestamp))
             else {
                 continue;
             };
             let group = if pinned {
                 TimeGroup::Pinned
             } else {
-                TimeGroup::of(timestamp, self.now_ms)
+                TimeGroup::of(timestamp, now)
             };
             if current != Some(group) {
                 rows.push(Row::Group(group));
-                heights.push(group_h);
                 current = Some(group);
             }
             rows.push(Row::Entry(mi));
-            heights.push(if matches!(class, ContentClass::Image) {
-                image_h
-            } else {
-                text_h
-            });
         }
 
         // 仅“保留”已有选中项，不再默认选中第一条——保证重新打开时是中性状态。
-        self.selected_row = prev_meta.and_then(|mi| {
+        self.selected_row = prev_selected.and_then(|mi| {
             rows.iter()
                 .position(|r| matches!(r, Row::Entry(m) if *m == mi))
         });
+        self.expanded_row = prev_expanded.and_then(|mi| {
+            rows.iter()
+                .position(|r| matches!(r, Row::Entry(m) if *m == mi))
+        });
+        // 展开项若已不再可展开则收起。
+        if let Some(row) = self.expanded_row
+            && !self.is_row_expandable(row)
+        {
+            self.expanded_row = None;
+        }
+
         self.rows = rows;
+        self.apply_row_sizes();
+        self.total_count = self.store.count().unwrap_or(0);
+    }
+
+    /// 重算每行高度（展开项更高），并刷新虚拟列表的行高契约。
+    fn apply_row_sizes(&mut self) {
+        let (_, _, group_h) = row_heights(self.config.density);
+        let mut heights: Vec<f32> = Vec::with_capacity(self.rows.len());
+        for (i, row) in self.rows.iter().enumerate() {
+            match row {
+                Row::Group(_) => heights.push(group_h),
+                Row::Entry(mi) => {
+                    let meta = self.index.meta_at(*mi);
+                    let class = meta.map(|m| m.class).unwrap_or(ContentClass::Text);
+                    let base = item_base_height(class, self.config.density);
+                    let h = match meta {
+                        Some(m) if self.expanded_row == Some(i) && m.is_expandable() => {
+                            base + expanded_body_height(m.class)
+                        }
+                        _ => base,
+                    };
+                    heights.push(h);
+                }
+            }
+        }
         self.row_h_px = heights;
         let sizes: Vec<Size<Pixels>> = self
             .row_h_px
@@ -408,7 +463,105 @@ impl ClipMate {
             .map(|h| size(px(0.0), px(*h)))
             .collect();
         self.row_sizes = Rc::new(sizes);
-        self.total_count = self.store.count().unwrap_or(0);
+    }
+
+    /// 某行是否可展开（仅在主面板、且该行是条目行时成立）。
+    fn is_row_expandable(&self, index: usize) -> bool {
+        match self.rows.get(index) {
+            Some(Row::Entry(mi)) => self
+                .index
+                .meta_at(*mi)
+                .map(|m| m.is_expandable())
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// 立即展开某行（若可展开）。同一时刻只展开一行。
+    ///
+    /// 展开会改变行高，进而推动其它行。若被收起的旧展开行在目标行**上方**，
+    /// 目标行会被上移；这里用滚动补偿抵消这段位移，让光标下的行保持不动，
+    /// 避免“收起 → 目标行移走 → 又重新悬停旧行”的反复横跳。
+    fn expand_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.mode != ViewMode::Main || !self.is_row_expandable(index) {
+            return;
+        }
+        if self.expanded_row == Some(index) {
+            return;
+        }
+        let old = self.expanded_row;
+        let old_extra = old.and_then(|o| self.row_extra_height(o));
+        self.expanded_row = Some(index);
+        // 切换条目时重置预览滚动位置。
+        self.preview_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.apply_row_sizes();
+        // 旧展开行在目标行上方：收起使其上移 `old_extra`，回滚等量滚动量。
+        if let Some(o) = old
+            && o < index
+            && let Some(extra) = old_extra
+        {
+            self.nudge_scroll(-extra);
+        }
+        self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// 某行展开时相对缩略态多出的高度；不可展开时为 `None`。
+    fn row_extra_height(&self, row: usize) -> Option<f32> {
+        match self.rows.get(row) {
+            Some(Row::Entry(mi)) => self
+                .index
+                .meta_at(*mi)
+                .filter(|m| m.is_expandable())
+                .map(|m| expanded_body_height(m.class)),
+            _ => None,
+        }
+    }
+
+    /// 在当前滚动位置上增加 `delta`（像素），并夹在合法范围内。
+    fn nudge_scroll(&self, delta: f32) {
+        let offset = self.scroll.offset();
+        let max = self.scroll.max_offset();
+        let y = (offset.y + px(delta)).clamp(px(0.0), max.y);
+        self.scroll.set_offset(point(offset.x, y));
+    }
+
+    /// 收起当前展开项（不改动选中）。
+    fn collapse_expanded(&mut self, cx: &mut Context<Self>) {
+        if self.expanded_row.take().is_some() {
+            self.apply_row_sizes();
+            cx.notify();
+        }
+    }
+
+    /// 预览内容当前是否可滚动（按住 ⌥ 且展开项是长文本 / 富文本）。
+    fn preview_is_scrollable(&self) -> bool {
+        if !self.alt_held {
+            return false;
+        }
+        let Some(row) = self.expanded_row else {
+            return false;
+        };
+        match self.rows.get(row) {
+            Some(Row::Entry(mi)) => self
+                .index
+                .meta_at(*mi)
+                .map(|m| matches!(m.class, ContentClass::Text | ContentClass::RichText))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// 滚动预览正文；返回是否实际滚动（不可滚动时返回 `false`，调用方可回退）。
+    fn scroll_preview(&self, delta: f32) -> bool {
+        if !self.preview_is_scrollable() {
+            return false;
+        }
+        let offset = self.preview_scroll.offset();
+        let max = self.preview_scroll.max_offset();
+        let y = (offset.y + px(delta)).clamp(px(0.0), max.y);
+        self.preview_scroll.set_offset(point(px(0.0), y));
+        true
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -430,9 +583,17 @@ impl ClipMate {
         for _ in 0..len {
             i = (i + delta).rem_euclid(len);
             if matches!(self.rows[i as usize], Row::Entry(_)) {
-                self.selected_row = Some(i as usize);
-                self.scroll
-                    .scroll_to_item(i as usize, ScrollStrategy::Center);
+                let row = i as usize;
+                self.selected_row = Some(row);
+                // 键盘选中立即展开（可展开时）。
+                self.expanded_row = if self.is_row_expandable(row) {
+                    Some(row)
+                } else {
+                    None
+                };
+                self.preview_scroll.set_offset(point(px(0.0), px(0.0)));
+                self.apply_row_sizes();
+                self.scroll.scroll_to_item(row, ScrollStrategy::Center);
                 cx.notify();
                 return;
             }
@@ -518,7 +679,8 @@ impl ClipMate {
         self.prev_app = paste::remember_frontmost();
         self.now_ms = now_ms();
         self.mode = ViewMode::Main;
-        // 重新打开时回到中性状态：不保留上次的选中/悬停高亮。
+        // 重新打开时回到中性状态：不保留上次的选中/悬停/展开。
+        self.expanded_row = None;
         self.rebuild_rows(cx);
         self.selected_row = None;
         self.hovered_row = None;
@@ -612,7 +774,9 @@ impl ClipMate {
             .unwrap_or_default();
         self.index.rebuild(metas);
         self.image_cache.borrow_mut().clear();
+        *self.expand_text_cache.borrow_mut() = None;
         self.selected_row = None;
+        self.expanded_row = None;
         self.refresh_storage_info();
         self.rebuild_rows(cx);
         cx.notify();
@@ -666,6 +830,31 @@ impl ClipMate {
         Some(image)
     }
 
+    /// 展开态图片的原始尺寸与文件大小。
+    fn image_detail(&self, meta: &ClipboardEntryMeta) -> Option<list_item::ImageDetail> {
+        let path = meta.blob_path.as_ref()?;
+        let bytes = std::fs::metadata(path).ok()?.len();
+        let (width, height) = image::image_dimensions(path).ok()?;
+        Some(list_item::ImageDetail {
+            width,
+            height,
+            bytes,
+        })
+    }
+
+    /// 展开态长文本/富文本的全文（带缓存，避免每帧读库）。
+    fn expanded_text(&self, meta: &ClipboardEntryMeta) -> Option<SharedString> {
+        if let Some((id, text)) = self.expand_text_cache.borrow().as_ref()
+            && id == &meta.id
+        {
+            return Some(text.clone());
+        }
+        let entry = self.store.get(&meta.id).ok().flatten()?;
+        let text = SharedString::from(entry.content);
+        *self.expand_text_cache.borrow_mut() = Some((meta.id.clone(), text.clone()));
+        Some(text)
+    }
+
     /// 找到某个条目 id 对应的行下标。
     fn row_of_meta(&self, id: &str) -> Option<usize> {
         self.rows.iter().position(|row| match row {
@@ -701,11 +890,56 @@ impl ClipMate {
     // ---- 动作处理器 ----
 
     fn on_select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        // 按住 ⌥ 且预览可滚动时，↑/↓ 用于滚动预览。
+        if self.scroll_preview(PREVIEW_LINE_STEP) {
+            return;
+        }
         self.move_selection(1, cx);
     }
 
     fn on_select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
+        if self.scroll_preview(-PREVIEW_LINE_STEP) {
+            return;
+        }
         self.move_selection(-1, cx);
+    }
+
+    fn on_preview_page_up(
+        &mut self,
+        _: &PreviewScrollPageUp,
+        _: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let step = crate::ui::EXPAND_TEXT_BODY_HEIGHT;
+        let _ = self.scroll_preview(-step);
+    }
+
+    fn on_preview_page_down(
+        &mut self,
+        _: &PreviewScrollPageDown,
+        _: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let step = crate::ui::EXPAND_TEXT_BODY_HEIGHT;
+        let _ = self.scroll_preview(step);
+    }
+
+    fn on_preview_top(&mut self, _: &PreviewScrollTop, _: &mut Window, _cx: &mut Context<Self>) {
+        if self.preview_is_scrollable() {
+            self.preview_scroll.set_offset(point(px(0.0), px(0.0)));
+        }
+    }
+
+    fn on_preview_bottom(
+        &mut self,
+        _: &PreviewScrollBottom,
+        _: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if self.preview_is_scrollable() {
+            let max = self.preview_scroll.max_offset();
+            self.preview_scroll.set_offset(point(px(0.0), max.y));
+        }
     }
 
     fn on_confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
@@ -768,7 +1002,9 @@ impl ClipMate {
             .collect();
         self.index.rebuild(remaining);
         self.image_cache.borrow_mut().clear();
+        *self.expand_text_cache.borrow_mut() = None;
         self.selected_row = None;
+        self.expanded_row = None;
         self.refresh_storage_info();
         self.rebuild_rows(cx);
         cx.notify();
@@ -793,51 +1029,90 @@ impl ClipMate {
                 };
                 let selected = self.selected_row == Some(index);
                 let hovered = self.hovered_row == Some(index);
+                let expanded = self.expanded_row == Some(index) && meta.is_expandable();
+                let compact_height = item_base_height(meta.class, self.config.density);
                 let image = if matches!(meta.class, ContentClass::Image) {
                     self.image_for(&meta)
                 } else {
                     None
                 };
+                let image_detail = if expanded && matches!(meta.class, ContentClass::Image) {
+                    self.image_detail(&meta)
+                } else {
+                    None
+                };
+                let expand_text = if expanded
+                    && matches!(meta.class, ContentClass::Text | ContentClass::RichText)
+                {
+                    self.expanded_text(&meta)
+                } else {
+                    None
+                };
                 let show_source = self.config.show_source;
+                let interactive = self.alt_held;
 
-                list_item::entry_row(&meta, selected, hovered, height, image, show_source, cx)
-                    .id(("clipmate-row", index))
-                    .on_hover(cx.listener(move |this, hovered, _window, cx| {
-                        // 仅当“离开的正是当前悬停行”时才清除悬停状态。
-                        // 否则旧行的 leave 事件可能在新行 enter 之后到达，
-                        // 把新行的悬停清掉——这正是向下滑有、向上滑没有的原因。
-                        let next = if *hovered {
-                            Some(index)
-                        } else if this.hovered_row == Some(index) {
-                            None
-                        } else {
-                            return;
-                        };
-                        if this.hovered_row != next {
-                            this.hovered_row = next;
-                            cx.notify();
-                        }
-                    }))
-                    // 右键先选中该行，再弹出菜单。
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, _event, _window, cx| {
-                            this.selected_row = Some(index);
-                            cx.notify();
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                list_item::entry_row(
+                    &meta,
+                    selected,
+                    hovered,
+                    expanded,
+                    compact_height,
+                    height,
+                    image,
+                    image_detail,
+                    expand_text,
+                    interactive,
+                    &self.preview_scroll,
+                    show_source,
+                    cx,
+                )
+                .id(("clipmate-row", index))
+                .on_hover(cx.listener(move |this, hovered, _window, cx| {
+                    if *hovered {
+                        this.hovered_row = Some(index);
+                        // 延迟 180ms 后展开；用代数计数丢弃过期的延迟任务。
+                        this.hover_gen = this.hover_gen.wrapping_add(1);
+                        let token = this.hover_gen;
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(HOVER_EXPAND_DELAY).await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.hover_gen == token && this.hovered_row == Some(index) {
+                                    this.expand_row(index, cx);
+                                }
+                            });
+                        })
+                        .detach();
+                        cx.notify();
+                        return;
+                    }
+                    // 只清除“正是本行”的悬停标记；收起统一交给列表容器的
+                    // on_hover(false)，这样行与行之间移动不会触发列表重排。
+                    if this.hovered_row == Some(index) {
+                        this.hovered_row = None;
+                        cx.notify();
+                    }
+                }))
+                // 右键先选中并展开该行，再弹出菜单。
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _event, _window, cx| {
                         this.selected_row = Some(index);
-                        this.confirm_selected(cx);
-                    }))
-                    .context_menu(|menu, _window, _cx| {
-                        menu.menu("固定 / 取消固定", Box::new(TogglePin))
-                            .separator()
-                            .menu("删除", Box::new(DeleteSelected))
-                            .separator()
-                            .menu("清空历史", Box::new(ClearHistory))
-                    })
-                    .into_any_element()
+                        this.expand_row(index, cx);
+                        cx.notify();
+                    }),
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.selected_row = Some(index);
+                    this.confirm_selected(cx);
+                }))
+                .context_menu(|menu, _window, _cx| {
+                    menu.menu("固定 / 取消固定", Box::new(TogglePin))
+                        .separator()
+                        .menu("删除", Box::new(DeleteSelected))
+                        .separator()
+                        .menu("清空历史", Box::new(ClearHistory))
+                })
+                .into_any_element()
             }
         }
     }
@@ -883,8 +1158,16 @@ impl ClipMate {
                 .into_any_element()
         } else {
             div()
+                .id("clipmate-list-area")
                 .flex_1()
                 .min_h_0()
+                // 光标离开整个列表区域时才收起预览；在行与行之间移动不收起，
+                // 避免“收起旧行 → 目标行被顶走 → 又悬停回旧行”的抖动。
+                .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                    if !*hovered {
+                        this.collapse_expanded(cx);
+                    }
+                }))
                 .child(
                     v_virtual_list(
                         cx.entity(),
@@ -952,6 +1235,26 @@ impl Render for ClipMate {
             .on_action(cx.listener(Self::on_toggle_pin))
             .on_action(cx.listener(Self::on_delete_selected))
             .on_action(cx.listener(Self::on_clear_history))
+            .on_action(cx.listener(Self::on_preview_page_up))
+            .on_action(cx.listener(Self::on_preview_page_down))
+            .on_action(cx.listener(Self::on_preview_top))
+            .on_action(cx.listener(Self::on_preview_bottom))
+            // 监听 ⌥ 的按下/释放：按住时预览可交互（接收滚轮 / 键盘）。
+            .on_modifiers_changed(cx.listener(
+                |this, event: &ModifiersChangedEvent, _window, cx| {
+                    let held = event.modifiers.alt;
+                    if this.alt_held == held {
+                        return;
+                    }
+                    this.alt_held = held;
+                    // 松开 ⌥ 时，若光标已不在展开行上，则收起预览。
+                    if !held && this.expanded_row.is_some() && this.hovered_row != this.expanded_row
+                    {
+                        this.expanded_row = None;
+                    }
+                    cx.notify();
+                },
+            ))
             .on_action(cx.listener(|this, _: &QuickPaste1, _w, cx| this.paste_nth(0, cx)))
             .on_action(cx.listener(|this, _: &QuickPaste2, _w, cx| this.paste_nth(1, cx)))
             .on_action(cx.listener(|this, _: &QuickPaste3, _w, cx| this.paste_nth(2, cx)))

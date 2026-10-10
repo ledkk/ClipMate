@@ -666,11 +666,27 @@ impl ClipMate {
     }
 
     fn toggle_panel(&mut self, cx: &mut Context<Self>) {
-        if self.visible {
+        // 用真实窗口状态判断：面板“可见但失焦”（用户点了别的应用）时，
+        // 按热键应把它重新拉到前台，而不是把它隐藏——否则会出现“第一次按没
+        // 反应/把面板藏了、第二次才唤出”的错觉。
+        if self.panel_is_active(cx) {
             self.hide_panel(cx);
         } else {
             self.show_panel(cx);
         }
+    }
+
+    /// 面板当前是否**可见且为活动（可接收按键）窗口**。
+    fn panel_is_active(&self, cx: &mut Context<Self>) -> bool {
+        if !self.visible {
+            return false;
+        }
+        let Some(handle) = self.window_handle else {
+            return false;
+        };
+        handle
+            .update(cx, |_, window, _| window.is_window_active())
+            .unwrap_or(false)
     }
 
     pub fn show_panel(&mut self, cx: &mut Context<Self>) {

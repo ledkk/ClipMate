@@ -127,6 +127,8 @@ pub struct ClipMate {
     pub(crate) settings_section: SettingsSection,
     pub(crate) recording_hotkey: bool,
     pub(crate) storage: StorageInfo,
+    /// 「关于」浮层是否打开。
+    about_open: bool,
 }
 
 /// 全局持有主视图的弱引用。
@@ -227,6 +229,7 @@ impl ClipMate {
             settings_section: SettingsSection::General,
             recording_hotkey: false,
             storage: StorageInfo::default(),
+            about_open: false,
         };
         app.rebuild_rows(cx);
         app.refresh_storage_info();
@@ -331,7 +334,7 @@ impl ClipMate {
             TrayCommand::OpenSettings => self.open_settings(cx),
             TrayCommand::OpenDataDir => open_data_dir(),
             TrayCommand::CheckUpdates => self.check_updates(),
-            TrayCommand::About => log_line("ClipMate 0.1.0 — 本地剪贴板历史管理器"),
+            TrayCommand::About => self.open_about(cx),
             TrayCommand::Quit => cx.quit(),
         }
     }
@@ -343,6 +346,141 @@ impl ClipMate {
         }
         self.updating = true;
         update::spawn(self.update_tx.clone());
+    }
+
+    /// 打开「关于」浮层（必要时先唤出面板）。
+    pub(crate) fn open_about(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            self.show_panel(cx);
+        }
+        self.about_open = true;
+        cx.notify();
+    }
+
+    /// 关闭「关于」浮层。
+    pub(crate) fn close_about(&mut self, cx: &mut Context<Self>) {
+        if self.about_open {
+            self.about_open = false;
+            cx.notify();
+        }
+    }
+
+    /// 「关于」浮层里的文本按钮。
+    fn about_button(
+        &self,
+        cx: &mut Context<Self>,
+        label: &'static str,
+        primary: bool,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let cb = Rc::new(on_click);
+        let (bg, fg) = if primary {
+            (colors.primary, colors.primary_foreground)
+        } else {
+            (colors.muted, colors.secondary_foreground)
+        };
+        div()
+            .id(label)
+            .h(px(30.0))
+            .px_4()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(colors.border)
+            .bg(bg)
+            .text_sm()
+            .text_color(fg)
+            .hover(|s| s.opacity(0.9))
+            .child(label)
+            .on_click(cx.listener(move |this, _e, _w, cx| cb(this, cx)))
+            .into_any_element()
+    }
+
+    /// 「关于 ClipMate」浮层：半透明遮罩 + 居中的信息卡片。
+    fn render_about(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let version = env!("CARGO_PKG_VERSION");
+        let repo = "https://github.com/ledkk/ClipMate";
+
+        let card = v_flex()
+            .id("about-card")
+            .w(px(380.0))
+            .gap_3()
+            .p_5()
+            .rounded(px(12.0))
+            .bg(colors.background)
+            .border_1()
+            .border_color(colors.window_border)
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("ClipMate"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child(SharedString::from(format!("版本 v{version}"))),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .child("轻量、隐私优先的跨平台剪贴板历史管理器"),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(SharedString::from(format!("仓库：{repo}"))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child("许可证：MIT"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .justify_end()
+                    .child(self.about_button(cx, "检查更新", false, |this, cx| {
+                        this.close_about(cx);
+                        this.check_updates();
+                    }))
+                    .child(self.about_button(cx, "打开仓库", false, |_this, _cx| {
+                        open_url(repo);
+                    }))
+                    .child(self.about_button(cx, "关闭", true, |this, cx| {
+                        this.close_about(cx);
+                    })),
+            )
+            // 点击卡片本身不应关闭浮层。
+            .on_click(cx.listener(|_this, _e, _w, cx| cx.stop_propagation()));
+
+        div()
+            .id("about-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .w_full()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.35))
+            .on_click(cx.listener(|this, _e, _w, cx| this.close_about(cx)))
+            .child(card)
+            .into_any_element()
     }
 
     /// 把一次捕获转换为条目并落库/入索引。
@@ -663,7 +801,7 @@ impl ClipMate {
 
     /// 把选中项写回剪贴板，隐藏面板，并合成 Cmd+V。
     fn confirm_selected(&mut self, cx: &mut Context<Self>) {
-        if self.mode != ViewMode::Main {
+        if self.about_open || self.mode != ViewMode::Main {
             return;
         }
         let Some(row) = self.selected_row else { return };
@@ -739,6 +877,7 @@ impl ClipMate {
         self.now_ms = now_ms();
         self.mode = ViewMode::Main;
         // 重新打开时回到中性状态：不保留上次的选中/悬停/展开。
+        self.about_open = false;
         self.expanded_row = None;
         self.rebuild_rows(cx);
         self.selected_row = None;
@@ -761,6 +900,7 @@ impl ClipMate {
     fn hide_panel(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
         self.recording_hotkey = false;
+        self.about_open = false;
         cx.hide();
     }
 
@@ -1006,7 +1146,9 @@ impl ClipMate {
     }
 
     fn on_dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
-        if self.mode == ViewMode::Settings {
+        if self.about_open {
+            self.close_about(cx);
+        } else if self.mode == ViewMode::Settings {
             self.back_to_main(cx);
         } else {
             self.hide_panel(cx);
@@ -1292,7 +1434,7 @@ impl Render for ClipMate {
             ViewMode::Settings => self.render_settings(window, cx),
         };
 
-        v_flex()
+        let mut root = v_flex()
             .id("clipmate-root")
             .key_context("ClipMate")
             .size_full()
@@ -1302,6 +1444,7 @@ impl Render for ClipMate {
             .border_1()
             .border_color(colors.window_border)
             .overflow_hidden()
+            .relative()
             .on_action(cx.listener(Self::on_select_next))
             .on_action(cx.listener(Self::on_select_prev))
             .on_action(cx.listener(Self::on_confirm))
@@ -1329,13 +1472,31 @@ impl Render for ClipMate {
             .on_action(cx.listener(|this, _: &QuickPaste7, _w, cx| this.paste_nth(6, cx)))
             .on_action(cx.listener(|this, _: &QuickPaste8, _w, cx| this.paste_nth(7, cx)))
             .on_action(cx.listener(|this, _: &QuickPaste9, _w, cx| this.paste_nth(8, cx)))
-            .child(body)
+            .child(body);
+
+        if self.about_open {
+            let about = self.render_about(cx);
+            root = root.child(about);
+        }
+        root
     }
 }
 
 /// 当前 Unix 毫秒时间戳。
 fn now_ms() -> i64 {
     storage::now_millis()
+}
+
+/// 用系统默认浏览器打开 URL。
+fn open_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
 /// 在文件管理器中打开数据目录。

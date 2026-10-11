@@ -3,11 +3,12 @@
 # 从 assets/icon.svg 与 assets/icon-mono.svg 生成各平台图标资源：
 #   assets/icon-1024.png        通用 PNG（Linux / Windows / 源图）
 #   assets/icon.icns            macOS 应用图标
+#   assets/icon.ico             Windows 应用图标（由 scripts/pngs-to-ico.py 合成）
 #   assets/tray-icon.png        macOS 菜单栏模板图标（单色，随明暗自动反色）
 #   assets/tray-icon-color.png  其它平台的托盘图标（彩色）
 #
-# 依赖 macOS 自带的 sips / iconutil；其它平台请安装 librsvg 与 ImageMagick
-# 后自行转换，或直接使用仓库内已生成的资源。
+# 依赖 macOS 自带的 sips / iconutil（以及 python3 生成 .ico）；其它平台请安装
+# librsvg 等工具后自行转换，或直接使用仓库内已生成的资源。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -47,6 +48,20 @@ resize icon_256x256@2x.png 512
 resize icon_512x512.png 512
 resize icon_512x512@2x.png 1024
 iconutil -c icns "$ICONSET" -o "$ASSETS/icon.icns"
+
+echo "==> 生成 Windows icon.ico"
+if command -v python3 >/dev/null 2>&1; then
+  ICO_WORK="$WORK/ico"
+  mkdir -p "$ICO_WORK"
+  for s in 16 32 48 64 128 256; do
+    sips -z "$s" "$s" "$WORK/icon-1024.png" --out "$ICO_WORK/icon-$s.png" >/dev/null
+  done
+  python3 "$ROOT/scripts/pngs-to-ico.py" "$ASSETS/icon.ico" \
+    "$ICO_WORK/icon-16.png" "$ICO_WORK/icon-32.png" "$ICO_WORK/icon-48.png" \
+    "$ICO_WORK/icon-64.png" "$ICO_WORK/icon-128.png" "$ICO_WORK/icon-256.png"
+else
+  echo "提示：未找到 python3，跳过 icon.ico（仓库内已包含生成好的文件）。"
+fi
 
 echo "==> 完成，输出位于 $ASSETS"
 ls -1 "$ASSETS"

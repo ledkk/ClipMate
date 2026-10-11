@@ -65,7 +65,19 @@ tar = "0.4"
 flate2 = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.58", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+# 合成 Ctrl+V（SendInput）、前台窗口/进程名（GetForegroundWindow / QueryFullProcessImageNameW）、
+# 剪贴板变更序号（GetClipboardSequenceNumber）。
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+    "Win32_System_DataExchange",
+] }
+
+[build-dependencies]
+# Windows 可执行文件图标与版本信息（在 build.rs 中按目标平台启用）。
+winresource = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

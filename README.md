@@ -14,17 +14,22 @@ cargo run
 
 首次启动会：
 
-1. 在 `~/Library/Application Support/ClipMate/` 下创建 `clipmate.db`、`blobs/` 与（首次修改设置后的）`config.json`；
+1. 创建数据目录（macOS `~/Library/Application Support/ClipMate/`、Windows `%APPDATA%\ClipMate\`、
+   Linux `~/.local/share/ClipMate/`）及其中的 `clipmate.db`、`blobs/` 与（首次修改设置后的）`config.json`；
 2. **静默常驻托盘**（不抢焦点），后台开始记录剪贴板；
-3. 注册全局唤出热键 `⌘⇧V`，按下后弹出面板（760 × 560，居中，浮动置顶，毛玻璃背景）。
+3. 注册全局唤出热键（macOS `⌘⇧V`，Windows / Linux `Win+Shift+V`），按下后弹出面板
+   （760 × 560，居中，浮动置顶，毛玻璃背景）。
 
-设置页可通过面板内 `⌘,` 或托盘菜单「设置...」打开。
+设置页可通过面板内 `⌘,`（Windows / Linux `Ctrl+,`）或托盘菜单「设置...」打开。
 
-### macOS 权限
+### 平台权限
 
-- **辅助功能（Accessibility）**：合成 `⌘V` 需要授权。
+- **macOS**：合成 `⌘V` 需要「辅助功能（Accessibility）」授权。
   `系统设置 → 隐私与安全性 → 辅助功能` 勾选运行 ClipMate 的终端 / 应用。
-- 未授权时应用照常运行，只是“粘贴到原窗口”不会生效（复制到剪贴板仍然有效）。
+  未授权时应用照常运行，只是“粘贴到原窗口”不会生效（复制到剪贴板仍然有效）。
+- **Windows**：无需额外授权即可合成 `Ctrl+V`。若目标窗口以更高权限运行（UIPI），
+  系统会丢弃合成的按键；此时可让 ClipMate 以相同权限运行。
+- **Linux**：目前仅写入剪贴板，不合成粘贴按键。
 
 ---
 
@@ -84,11 +89,11 @@ src/
 ├── models.rs      领域模型：ClipboardEntry / Meta / ContentType / ContentClass / TimeGroup
 ├── storage.rs     SQLite（rusqlite）+ Blob + LRU 缓存 + 保留清理 + JSON 导入导出
 ├── search.rs      内存倒排索引 + 前缀 + 子序列模糊搜索
-├── capture.rs     独立线程轮询剪贴板：changeCount / 防抖 / 去重 / 敏感过滤 / 类型开关
+├── capture.rs     独立线程轮询剪贴板：变化检测 / 防抖 / 去重 / 敏感过滤 / 类型开关
 ├── hotkey.rs      global-hotkey 封装（支持运行时重注册）
 ├── tray.rs        tray-icon 封装 + 程序化图标 + 菜单
 ├── update.rs     GitHub Releases 检查 / 下载 / 安装更新
-├── paste.rs       Cmd+V 合成 + 前台应用缓存
+├── paste.rs       粘贴按键合成（macOS Cmd+V / Windows Ctrl+V）+ 前台应用缓存
 ├── config.rs      config.json 读写（设置数据模型）
 ├── theme.rs       Catppuccin 调色板 → 主题 token + 领域颜色映射
 └── ui/
@@ -101,15 +106,20 @@ assets/            图标资源
 ├── icon.svg           应用图标源文件（蓝色圆角底 + 白色剪贴板）
 ├── icon-mono.svg      单色图标源文件（菜单栏模板）
 ├── icon.icns          macOS 应用图标（由脚本生成）
+├── icon.ico           Windows 应用图标（由脚本生成）
 ├── icon-1024.png      通用 PNG（Linux / Windows）
 ├── tray-icon.png      macOS 菜单栏模板图标（单色）
 └── tray-icon-color.png 其它平台托盘图标（彩色）
 
+build.rs           构建脚本：Windows 目标下嵌入图标与版本信息
+
 scripts/
-├── gen-icons.sh       从 SVG 生成各平台图标资源
+├── gen-icons.sh       从 SVG 生成各平台图标资源（含 Windows .ico）
+├── pngs-to-ico.py     由 PNG 合成 Windows .ico（仅用标准库）
 ├── package.sh         跨平台打包入口（按系统分发）
 ├── package-macos.sh   打包 macOS .app（可选 .dmg / .zip，支持多架构）
-└── package-linux.sh   打包 Linux tar.gz + .desktop
+├── package-linux.sh   打包 Linux tar.gz + .desktop
+└── package-windows.sh 打包 Windows 便携 zip（可选 NSIS 安装程序）
 
 .github/
 └── workflows/
@@ -155,6 +165,9 @@ CREATE INDEX idx_pinned ON entries(pinned);
 ---
 
 ## 键盘操作（界面上不展示）
+
+> 下表中的 `⌘` 在 Windows / Linux 上为 `Ctrl`（应用内部统一使用 GPUI 的
+> `secondary` 修饰键，会自动映射到各平台的主修饰键）。
 
 | 按键 | 行为 |
 | --- | --- |
@@ -227,6 +240,22 @@ sudo apt-get install -y build-essential pkg-config cmake \
 
 运行时还需要 `libayatana-appindicator3-1`（或 `libappindicator3-1`）才能显示托盘图标。
 
+### Windows
+
+在 Windows 上使用 Git Bash / MSYS2 运行（依赖 `cargo` 与 PowerShell 的 `Compress-Archive`）：
+
+```sh
+scripts/package-windows.sh               # dist/ClipMate-<版本>-windows-<arch>.zip
+scripts/package-windows.sh --installer   # 额外生成 ...-setup.exe（需要 NSIS 的 makensis）
+```
+
+- 可用 `TARGET`（rustup 目标三元组，如 `x86_64-pc-windows-msvc`）交叉/指定架构；
+  设置后产物名追加 `-<TARGET>` 后缀。
+- 便携包内含 `clipmate.exe`、`clipmate.ico`、`README.md` 与 `README-Windows.txt`；
+  解压后直接运行即可（首次运行常驻托盘，默认热键 `Win+Shift+V`）。
+- `build.rs` 会在 Windows 目标下把 `assets/icon.ico` 与版本信息嵌入 `clipmate.exe`，
+  使资源管理器/任务栏显示应用图标（缺少资源编译器时自动跳过，不影响构建）。
+
 ### 跨平台入口
 
 ```sh
@@ -238,8 +267,8 @@ scripts/package.sh                  # 按当前系统分发到上面的脚本
 仓库内置两条工作流（`.github/workflows/`）：
 
 - **CI**（`ci.yml`）：push / PR 时在 macOS 上执行 `cargo fmt --check`、
-  `cargo clippy --all-targets -- -D warnings` 与 `cargo test`，并在 Ubuntu 上
-  验证 Linux release 能否编译。
+  `cargo clippy --all-targets -- -D warnings` 与 `cargo test`，并在 Ubuntu 与
+  Windows 上验证 Linux / Windows release 能否编译。
 - **Release**（`release.yml`）：推送 `v*` 标签时自动打包各平台产物并发布
   GitHub Release。
 
@@ -257,6 +286,7 @@ git push origin v0.2.0
 | macOS（Apple Silicon） | `ClipMate-<版本>-aarch64-apple-darwin.dmg` / `.zip` |
 | macOS（Intel） | `ClipMate-<版本>-x86_64-apple-darwin.dmg` / `.zip` |
 | Linux（x86_64） | `ClipMate-<版本>-linux-x86_64.tar.gz` |
+| Windows（x86_64） | `ClipMate-<版本>-windows-x86_64.zip` / `...-setup.exe` |
 
 也可在 GitHub 的 Actions 页面手动触发 Release 工作流：此时仅构建并上传产物
 （下载为 workflow artifact），不会创建 Release。
@@ -270,9 +300,9 @@ git push origin v0.2.0
 
 - 用内置 HTTP 客户端（`ureq` + rustls）请求
   `https://api.github.com/repos/ledkk/ClipMate/releases/latest`，与本机版本（`Cargo.toml`）比较；
-- 若更新，按当前平台挑选资产（macOS `*-<arch>-apple-darwin.zip`、Linux `*-linux-<arch>.tar.gz`）
-  流式下载；用**纯 Rust 解压**（macOS `zip`、Linux `tar` + `flate2`）后替换应用
-  （macOS 替换 `.app`、Linux 覆盖可执行文件）并重启；
+- 若更新，按当前平台挑选资产（macOS `*-<arch>-apple-darwin.zip`、Linux `*-linux-<arch>.tar.gz`、
+  Windows `*-windows-<arch>.zip`）流式下载；用**纯 Rust 解压**后替换应用
+  （macOS 替换 `.app`、Linux 覆盖可执行文件、Windows 释放延迟脚本替换 `.exe`）并重启；
 - 全程在后台线程执行，结果通过系统通知 + 日志反馈。
 
 > - 仅**用户主动触发**，不做后台轮询；客户端会遵循 `HTTPS_PROXY` 等代理环境变量。
@@ -284,7 +314,7 @@ git push origin v0.2.0
 ```sh
 cargo fmt
 cargo clippy --all-targets   # 无警告
-cargo test                   # 38 个单元测试
+cargo test                   # 42 个单元测试
 ```
 
 ### 阶段状态
@@ -301,7 +331,10 @@ cargo test                   # 38 个单元测试
 ### 已知限制 / 待办
 
 - 图片 OCR（macOS Vision / Windows.Media.Ocr）尚未接入；
-- 「开机自启」开关目前只持久化配置，尚未真正注册登录项；
+- 「开机自启」开关目前只持久化配置，尚未真正注册登录项（Windows 上可手动把
+  快捷方式放入 `shell:startup`）；
 - 「界面语言」开关只保存选择，界面文案暂未做多语言切换；
 - 捕获类型开关中的「富文本」「文件路径」已建模，但当前捕获引擎只产出文本/图片；
+- Linux 尚不合成粘贴按键（仅写入剪贴板）；Windows 在目标窗口权限更高时会丢弃
+  合成的 `Ctrl+V`（UIPI 限制）；
 - 时间分组使用本地日历近似（纯 std，未引入 chrono）。

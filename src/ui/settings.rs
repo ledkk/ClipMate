@@ -420,13 +420,13 @@ impl ClipMate {
         out.push(self.row(
             "快速粘贴",
             Some("直接粘贴最近第 N 条记录"),
-            readonly_hint(cx, "⌘ 1-9"),
+            readonly_hint(cx, quick_paste_hint()),
             cx,
         ));
         out.push(self.row(
             "清空历史",
             Some("一键清空所有非固定记录"),
-            readonly_hint(cx, "⌘ ⇧ ⌫"),
+            readonly_hint(cx, clear_history_hint()),
             cx,
         ));
         out
@@ -1022,15 +1022,60 @@ fn readonly_hint(cx: &App, text: &'static str) -> AnyElement {
         .into_any_element()
 }
 
-/// 把 `super+shift+KeyV` 显示为 `⌘ ⇧ V`。
+/// 快捷粘贴提示（跟随平台主修饰键）。
+fn quick_paste_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘ 1-9"
+    } else {
+        "Ctrl 1-9"
+    }
+}
+
+/// 清空历史提示（跟随平台主修饰键）。
+fn clear_history_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘ ⇧ ⌫"
+    } else {
+        "Ctrl Shift ⌫"
+    }
+}
+
+/// 把 `super+shift+KeyV` 显示为平台习惯的按键名。
+///
+/// macOS 使用符号（⌘ ⇧ V）；Windows / Linux 使用文字（Win Shift V / Ctrl ...）。
 fn format_hotkey_display(hotkey: &str) -> String {
+    let macos = cfg!(target_os = "macos");
     hotkey
         .split('+')
         .map(|token| match token {
-            "super" | "cmd" | "meta" => "⌘",
-            "control" | "ctrl" => "⌃",
-            "alt" | "option" => "⌥",
-            "shift" => "⇧",
+            "super" | "cmd" | "meta" => {
+                if macos {
+                    "⌘"
+                } else {
+                    "Win"
+                }
+            }
+            "control" | "ctrl" => {
+                if macos {
+                    "⌃"
+                } else {
+                    "Ctrl"
+                }
+            }
+            "alt" | "option" => {
+                if macos {
+                    "⌥"
+                } else {
+                    "Alt"
+                }
+            }
+            "shift" => {
+                if macos {
+                    "⇧"
+                } else {
+                    "Shift"
+                }
+            }
             other => other
                 .strip_prefix("Key")
                 .or_else(|| other.strip_prefix("Digit"))
@@ -1091,9 +1136,9 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
-/// 缩短路径，仅保留末两级。
+/// 缩短路径，仅保留末两级（同时兼容 `/` 与 `\` 分隔符）。
 fn shorten_path(path: &str) -> String {
-    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
     if parts.len() <= 2 {
         path.to_string()
     } else {
@@ -1107,8 +1152,16 @@ mod tests {
 
     #[test]
     fn formats_hotkey_for_display() {
-        assert_eq!(format_hotkey_display("super+shift+KeyV"), "⌘ ⇧ V");
-        assert_eq!(format_hotkey_display("super+Digit1"), "⌘ 1");
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(format_hotkey_display("super+shift+KeyV"), "⌘ ⇧ V");
+            assert_eq!(format_hotkey_display("super+Digit1"), "⌘ 1");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(format_hotkey_display("super+shift+KeyV"), "Win Shift V");
+            assert_eq!(format_hotkey_display("super+Digit1"), "Win 1");
+        }
     }
 
     #[test]

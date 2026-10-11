@@ -1,8 +1,9 @@
-//! 粘贴行为：把选中内容写回系统剪贴板，并（在 macOS 上）合成 Cmd+V
-//! 投递到此前的前台应用。
+//! 粘贴行为：把选中内容写回系统剪贴板，并合成粘贴按键投递到此前的前台应用
+//! （macOS：Cmd+V；Windows：Ctrl+V）。
 //!
-//! 合成按键需要“辅助功能（Accessibility）”权限，未授权时系统会静默丢弃
-//! 事件，因此这里不做硬失败，仅返回错误供 UI 记录。
+//! 合成按键需要在 macOS 上拥有“辅助功能（Accessibility）”权限；Windows 上
+//! 则受 UIPI 限制，目标窗口权限更高时会被系统丢弃。因此这里不做硬失败，
+//! 仅返回错误供 UI 记录。
 
 use anyhow::Result;
 
@@ -10,31 +11,39 @@ use anyhow::Result;
 #[cfg(target_os = "macos")]
 const KEY_V: u16 = 0x09;
 
-/// 模拟 `Cmd+V`。非 macOS 平台为空操作（后续可接 Windows/Linux 实现）。
+/// 模拟粘贴（macOS `Cmd+V` / Windows `Ctrl+V`）。其它平台为空操作。
 pub fn simulate_paste() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         macos::send_cmd_v()?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win::send_ctrl_v()?;
     }
     Ok(())
 }
 
 /// 当前前台应用的名称（**必须在主线程调用**）。
 ///
-/// UI 线程用它更新捕获线程的缓存，避免捕获线程跨线程访问 AppKit。
+/// UI 线程用它更新捕获线程的缓存，避免捕获线程跨线程访问平台 API。
 pub fn frontmost_name() -> Option<String> {
     remember_frontmost().map(|app| app.name().to_string())
 }
 
 /// 捕获当前前台应用，供粘贴前恢复焦点使用。
 ///
-/// 返回不透明句柄；在非 macOS 平台返回 `None`。
+/// 返回不透明句柄；在其它平台返回 `None`。
 pub fn remember_frontmost() -> Option<FrontmostApp> {
     #[cfg(target_os = "macos")]
     {
         macos::frontmost_app()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        win::frontmost_app()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         None
     }
@@ -46,18 +55,25 @@ pub fn restore_frontmost(app: &FrontmostApp) -> bool {
     {
         macos::activate(app)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        win::activate(app)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = app;
         false
     }
 }
 
-/// 一个此前的前台应用句柄（仅 macOS 有实际内容）。
+/// 一个此前的前台应用句柄。
 #[derive(Debug, Clone)]
 pub struct FrontmostApp {
     #[cfg(target_os = "macos")]
     pid: i32,
+    /// Windows 前台窗口句柄（以 `isize` 保存以保证 `Send`）。
+    #[cfg(target_os = "windows")]
+    hwnd: isize,
     #[allow(dead_code)]
     name: String,
 }
@@ -115,6 +131,119 @@ mod macos {
             return false;
         };
         running.activateWithOptions(NSApplicationActivationOptions::empty())
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win {
+    use anyhow::{Result, anyhow};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+        VIRTUAL_KEY, VK_CONTROL, VK_V,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+    };
+    use windows::core::PWSTR;
+
+    use super::FrontmostApp;
+
+    /// 合成一次 Ctrl+V：Ctrl↓ → V↓ → V↑ → Ctrl↑。
+    pub fn send_ctrl_v() -> Result<()> {
+        let inputs = [
+            key_input(VK_CONTROL, false),
+            key_input(VK_V, false),
+            key_input(VK_V, true),
+            key_input(VK_CONTROL, true),
+        ];
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            return Err(anyhow!("发送 Ctrl+V 失败（可能被目标窗口的权限级别拦截）"));
+        }
+        Ok(())
+    }
+
+    fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        KEYBD_EVENT_FLAGS(0)
+                    },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    /// 读取当前前台窗口句柄、所属进程名。
+    pub fn frontmost_app() -> Option<FrontmostApp> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let name = process_name(hwnd).unwrap_or_default();
+        Some(FrontmostApp {
+            hwnd: hwnd.0 as isize,
+            name,
+        })
+    }
+
+    /// 把焦点还给此前的窗口（回到复制前的应用）。
+    pub fn activate(app: &FrontmostApp) -> bool {
+        let hwnd = HWND(app.hwnd as *mut core::ffi::c_void);
+        if hwnd.0.is_null() {
+            return false;
+        }
+        unsafe { SetForegroundWindow(hwnd).as_bool() }
+    }
+
+    /// 取窗口所属进程的可执行文件名（不含扩展名）。
+    fn process_name(hwnd: HWND) -> Option<String> {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid as *mut u32)) };
+        if pid == 0 {
+            return None;
+        }
+
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
+        let name = query_image_name(handle);
+        let _ = unsafe { CloseHandle(handle) };
+        name
+    }
+
+    fn query_image_name(handle: HANDLE) -> Option<String> {
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .ok()?;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        // 只保留文件名（C:\...\ClipMate.exe -> ClipMate）。
+        let file = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        let stem = file.strip_suffix(".exe").unwrap_or(file);
+        if stem.is_empty() {
+            None
+        } else {
+            Some(stem.to_string())
+        }
     }
 }
 

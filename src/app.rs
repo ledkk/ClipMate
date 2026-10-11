@@ -112,29 +112,31 @@ fn window_icon() -> Option<Arc<image::RgbaImage>> {
 }
 
 /// 注册全局动作键位。界面中不展示这些快捷键。
+///
+/// 使用 `secondary-` 前缀：macOS 上为 ⌘，Windows / Linux 上为 Ctrl。
 fn bind_keys(cx: &mut App) {
     const CTX: &str = "ClipMate";
     cx.bind_keys([
         KeyBinding::new("up", SelectPrev, Some(CTX)),
         KeyBinding::new("down", SelectNext, Some(CTX)),
         KeyBinding::new("escape", Dismiss, Some(CTX)),
-        KeyBinding::new("cmd-,", OpenSettings, Some(CTX)),
-        KeyBinding::new("cmd-p", TogglePin, Some(CTX)),
-        KeyBinding::new("cmd-backspace", DeleteSelected, Some(CTX)),
-        KeyBinding::new("cmd-shift-backspace", ClearHistory, Some(CTX)),
+        KeyBinding::new("secondary-,", OpenSettings, Some(CTX)),
+        KeyBinding::new("secondary-p", TogglePin, Some(CTX)),
+        KeyBinding::new("secondary-backspace", DeleteSelected, Some(CTX)),
+        KeyBinding::new("secondary-shift-backspace", ClearHistory, Some(CTX)),
         KeyBinding::new("pageup", PreviewScrollPageUp, Some(CTX)),
         KeyBinding::new("pagedown", PreviewScrollPageDown, Some(CTX)),
         KeyBinding::new("home", PreviewScrollTop, Some(CTX)),
         KeyBinding::new("end", PreviewScrollBottom, Some(CTX)),
-        KeyBinding::new("cmd-1", QuickPaste1, Some(CTX)),
-        KeyBinding::new("cmd-2", QuickPaste2, Some(CTX)),
-        KeyBinding::new("cmd-3", QuickPaste3, Some(CTX)),
-        KeyBinding::new("cmd-4", QuickPaste4, Some(CTX)),
-        KeyBinding::new("cmd-5", QuickPaste5, Some(CTX)),
-        KeyBinding::new("cmd-6", QuickPaste6, Some(CTX)),
-        KeyBinding::new("cmd-7", QuickPaste7, Some(CTX)),
-        KeyBinding::new("cmd-8", QuickPaste8, Some(CTX)),
-        KeyBinding::new("cmd-9", QuickPaste9, Some(CTX)),
+        KeyBinding::new("secondary-1", QuickPaste1, Some(CTX)),
+        KeyBinding::new("secondary-2", QuickPaste2, Some(CTX)),
+        KeyBinding::new("secondary-3", QuickPaste3, Some(CTX)),
+        KeyBinding::new("secondary-4", QuickPaste4, Some(CTX)),
+        KeyBinding::new("secondary-5", QuickPaste5, Some(CTX)),
+        KeyBinding::new("secondary-6", QuickPaste6, Some(CTX)),
+        KeyBinding::new("secondary-7", QuickPaste7, Some(CTX)),
+        KeyBinding::new("secondary-8", QuickPaste8, Some(CTX)),
+        KeyBinding::new("secondary-9", QuickPaste9, Some(CTX)),
     ]);
 }
 
@@ -173,25 +175,30 @@ fn intercept_navigation_keys(cx: &mut App) {
         }
 
         let mods = event.keystroke.modifiers;
-        let action: Option<Box<dyn Action>> = match (
-            mods.control,
-            mods.shift,
-            mods.platform,
-            event.keystroke.key.as_str(),
-        ) {
-            // ↑/↓、PageUp/Down、Home/End：不区分是否按住 ⌥，
-            // 交由处理器根据 alt_held 决定“滚动预览”还是“移动选中”。
-            (false, false, false, "up") => Some(Box::new(SelectPrev)),
-            (false, false, false, "down") => Some(Box::new(SelectNext)),
-            (false, false, false, "pageup") => Some(Box::new(PreviewScrollPageUp)),
-            (false, false, false, "pagedown") => Some(Box::new(PreviewScrollPageDown)),
-            (false, false, false, "home") => Some(Box::new(PreviewScrollTop)),
-            (false, false, false, "end") => Some(Box::new(PreviewScrollBottom)),
-            (false, false, false, "escape") => Some(Box::new(Dismiss)),
-            (false, false, true, "backspace") => Some(Box::new(DeleteSelected)),
-            (false, true, true, "backspace") => Some(Box::new(ClearHistory)),
-            _ => None,
+        // 跨平台适配：
+        // - `secondary`：macOS 的 ⌘ / Windows、Linux 的 Ctrl；
+        // - `other`：另一个主修饰键（macOS 的 ⌃ / Windows 的 Win），不应参与匹配。
+        let secondary = mods.secondary();
+        let other = if cfg!(target_os = "macos") {
+            mods.control
+        } else {
+            mods.platform
         };
+        let action: Option<Box<dyn Action>> =
+            match (other, mods.shift, secondary, event.keystroke.key.as_str()) {
+                // ↑/↓、PageUp/Down、Home/End：不区分是否按住 ⌥，
+                // 交由处理器根据 alt_held 决定“滚动预览”还是“移动选中”。
+                (false, false, false, "up") => Some(Box::new(SelectPrev)),
+                (false, false, false, "down") => Some(Box::new(SelectNext)),
+                (false, false, false, "pageup") => Some(Box::new(PreviewScrollPageUp)),
+                (false, false, false, "pagedown") => Some(Box::new(PreviewScrollPageDown)),
+                (false, false, false, "home") => Some(Box::new(PreviewScrollTop)),
+                (false, false, false, "end") => Some(Box::new(PreviewScrollBottom)),
+                (false, false, false, "escape") => Some(Box::new(Dismiss)),
+                (false, false, true, "backspace") => Some(Box::new(DeleteSelected)),
+                (false, true, true, "backspace") => Some(Box::new(ClearHistory)),
+                _ => None,
+            };
 
         if let Some(action) = action {
             window.dispatch_action(action, cx);

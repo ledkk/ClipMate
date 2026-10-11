@@ -61,3 +61,20 @@ jobs:
 
       - name: 编译 release
         run: cargo build --release --locked
+
+  build-windows:
+    name: 编译 (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Cargo 构建
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64
+
+      - name: 编译 release
+        run: cargo build --release --locked

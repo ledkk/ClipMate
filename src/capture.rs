@@ -1,8 +1,8 @@
 //! 剪贴板捕获引擎。
 //!
 //! 运行在独立的 OS 线程中，完全脱离 GPUI 的 async executor，避免阻塞 UI：
-//! 1. 轮询系统剪贴板的变化（macOS 用 `NSPasteboard.changeCount`，其余平台回退到
-//!    轮询内容哈希）；
+//! 1. 轮询系统剪贴板的变化（macOS 用 `NSPasteboard.changeCount`，Windows 用
+//!    `GetClipboardSequenceNumber`，其余平台回退到轮询内容哈希）；
 //! 2. 检测到变化后做 200ms 防抖，确保一次复制只落库一条；
 //! 3. 计算 SHA-256 用于 O(1) 去重（去重发生在存储层，这里只负责产出事件）；
 //! 4. 若前台应用命中敏感名单（密码管理器等），直接跳过；
@@ -314,7 +314,15 @@ fn current_change_token() -> Option<i64> {
     Some(pb.changeCount() as i64)
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Windows: 读取剪贴板变更序号（`GetClipboardSequenceNumber`），O(1) 变化检测。
+#[cfg(target_os = "windows")]
+fn current_change_token() -> Option<i64> {
+    use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    (seq != 0).then_some(seq as i64)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn current_change_token() -> Option<i64> {
     None
 }

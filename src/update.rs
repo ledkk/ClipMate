@@ -2,9 +2,10 @@
 //!
 //! 设计取舍：
 //! - **仅用户主动触发**（托盘菜单「检查更新」），不做后台轮询，最大限度减少网络。
-//! - 网络通过系统 `curl` 完成（macOS / Linux 自带），避免引入 HTTP/TLS 依赖；
-//!   `curl` 会自动读取 `HTTPS_PROXY` 等环境变量。
-//! - 安装按平台处理：macOS 覆盖 `.app` 后重启；Linux 覆盖可执行文件后重启。
+//! - 网络通过内置 HTTP 客户端（`ureq` + rustls）完成，不依赖系统 `curl`；
+//!   会遵循 `HTTPS_PROXY` 等代理环境变量。
+//! - 安装按平台处理：macOS 覆盖 `.app`、Linux 覆盖可执行文件、Windows 释放
+//!   延迟脚本替换 `.exe`，随后重启。
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -92,6 +93,8 @@ pub fn select_asset(assets: &[Asset]) -> Option<&Asset> {
     }
     let preferred: &[&str] = if cfg!(target_os = "macos") {
         &[".zip", ".dmg"]
+    } else if cfg!(target_os = "windows") {
+        &[".zip"]
     } else {
         &[".tar.gz", ".zip"]
     };
@@ -272,7 +275,11 @@ fn install(file: &Path, name: &str) -> Result<()> {
         let _ = name;
         install_linux(file)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        install_windows(file, name)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (file, name);
         anyhow::bail!("当前平台不支持自动安装，请手动更新")
@@ -336,6 +343,55 @@ fn install_linux(file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Windows：解压 `.zip`，通过一个延迟批处理替换正在运行的可执行文件并重启。
+///
+/// Windows 无法覆盖正在运行的 `.exe`，因此这里释放一个分离的 `.bat`：它等待
+/// 当前进程退出后重试 `move`，成功后启动新版本并自删除。
+#[cfg(target_os = "windows")]
+fn install_windows(file: &Path, name: &str) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    // `CREATE_NO_WINDOW`：不弹出控制台窗口。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if !name.ends_with(".zip") {
+        anyhow::bail!("Windows 仅支持 .zip 更新包，请手动更新");
+    }
+
+    let exe = std::env::current_exe().context("获取当前可执行文件路径失败")?;
+    let dir = temp_dir()?;
+    extract_zip(file, &dir)?;
+    let new_exe =
+        find_file(&dir, "clipmate.exe").ok_or_else(|| anyhow!("更新包内未找到 clipmate.exe"))?;
+
+    // 批处理：等待本进程退出 → 覆盖 exe（失败则重试）→ 启动新版本 → 自删除。
+    let bat = dir.join("clipmate-update.bat");
+    let script = format!(
+        "@echo off\r\n\
+         setlocal\r\n\
+         ping -n 2 127.0.0.1 >nul\r\n\
+         :retry\r\n\
+         move /Y \"{new}\" \"{cur}\" >nul 2>&1\r\n\
+         if errorlevel 1 (\r\n\
+         \x20 ping -n 2 127.0.0.1 >nul\r\n\
+         \x20 goto retry\r\n\
+         )\r\n\
+         start \"\" \"{cur}\"\r\n\
+         del \"%~f0\"\r\n",
+        new = new_exe.display(),
+        cur = exe.display(),
+    );
+    std::fs::write(&bat, script).context("写入更新脚本失败")?;
+
+    Command::new("cmd")
+        .args(["/C"])
+        .arg(&bat)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .context("启动更新脚本失败")?;
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn find_dir_with_ext(dir: &Path, ext: &str) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
@@ -357,7 +413,8 @@ fn find_dir_with_ext(dir: &Path, ext: &str) -> Option<PathBuf> {
     None
 }
 
-#[cfg(target_os = "linux")]
+/// 在解压目录中递归查找指定文件（Linux / Windows 更新用）。
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
@@ -373,8 +430,8 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-/// macOS：用纯 Rust 解压 zip 到目标目录。
-#[cfg(target_os = "macos")]
+/// 用纯 Rust 解压 zip 到目标目录（macOS `.app` / Windows `.zip` 更新用）。
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn extract_zip(zip_path: &Path, dest: &Path) -> Result<()> {
     let file = std::fs::File::open(zip_path).context("打开更新包失败")?;
     let mut archive = zip::ZipArchive::new(file).context("读取 zip 失败")?;
@@ -478,7 +535,45 @@ pub fn notify(title: &str, body: &str) {
     {
         let _ = Command::new("notify-send").args([title, body]).status();
     }
+    #[cfg(target_os = "windows")]
+    {
+        // 尽力而为的 Toast 通知：通过 PowerShell 调用 WinRT。
+        // 系统未注册对应 AppUserModelID 或 PowerShell 不可用时静默失败。
+        let script = format!(
+            concat!(
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] > $null;\n",
+                "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType=WindowsRuntime] > $null;\n",
+                "$t = @'\n<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{}</text><text id=\"2\">{}</text></binding></visual></toast>\n'@;\n",
+                "$x = New-Object Windows.Data.Xml.Dom.XmlDocument;\n",
+                "$x.LoadXml($t);\n",
+                "$n = [Windows.UI.Notifications.ToastNotification]::new($x);\n",
+                "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('ClipMate').Show($n);\n"
+            ),
+            xml_escape(title),
+            xml_escape(body),
+        );
+        let _ = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &script,
+            ])
+            .status();
+    }
     let _ = (title, body);
+}
+
+/// 转义 XML 文本节点中的特殊字符（Windows Toast 用）。
+#[cfg(target_os = "windows")]
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 #[cfg(target_os = "macos")]
@@ -487,7 +582,8 @@ fn applescript_string(s: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-/// 简单的 shell 单引号转义。
+/// 简单的 shell 单引号转义（macOS / Linux 重启脚本用）。
+#[cfg(unix)]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -532,11 +628,15 @@ mod tests {
                 name: "ClipMate-0.2.0-linux-x86_64.tar.gz".into(),
                 url: "d".into(),
             },
+            Asset {
+                name: "ClipMate-0.2.0-windows-x86_64.zip".into(),
+                url: "e".into(),
+            },
         ];
         let picked = select_asset(&assets).expect("应在当前平台选出资产");
         // 选中的资产必须包含当前平台标识。
         assert!(picked.name.contains(PLATFORM_KEY));
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         assert!(picked.name.ends_with(".zip"));
     }
 

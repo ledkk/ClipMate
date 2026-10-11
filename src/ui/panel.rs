@@ -835,13 +835,23 @@ impl ClipMate {
             }
         }
 
-        // 隐藏应用：macOS 的 `NSApp hide:` 会自动把焦点交还前一个应用。
-        // 随后在后台线程合成 Cmd+V（CGEvent 投递是线程安全的）。
+        // 隐藏面板后把焦点交还此前的前台应用：
+        // - macOS 的 `NSApp hide:` 会自动完成；
+        // - Windows 需显式 `SetForegroundWindow`，否则 Ctrl+V 会投递到本进程。
+        // 随后在后台线程合成粘贴键（事件投递是线程安全的）。
         self.visible = false;
-        self.prev_app.take();
+        let prev_app = self.prev_app.take();
         cx.hide();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(180));
+            #[cfg(target_os = "windows")]
+            if let Some(app) = &prev_app {
+                let _ = paste::restore_frontmost(app);
+                // 给目标窗口一点时间真正成为前台，再投递 Ctrl+V。
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = prev_app;
             let _ = paste::simulate_paste();
         });
     }

@@ -74,6 +74,8 @@ windows = { version = "0.58", features = [
     "Win32_System_Threading",
     "Win32_System_DataExchange",
 ] }
+# 更新包解压（纯 Rust，替代 PowerShell Expand-Archive）
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 # Windows 可执行文件图标与版本信息（在 build.rs 中按目标平台启用）。

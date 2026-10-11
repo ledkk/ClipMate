@@ -449,6 +449,8 @@ fn extract_zip(zip_path: &Path, dest: &Path) -> Result<()> {
             }
             let mut writer = std::fs::File::create(&out)?;
             std::io::copy(&mut entry, &mut writer)?;
+            // 权限位仅在 Unix（macOS）上有意义；Windows 忽略。
+            #[cfg(unix)]
             if let Some(mode) = entry.unix_mode() {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode));

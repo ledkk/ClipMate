@@ -846,9 +846,16 @@ impl ClipMate {
             std::thread::sleep(Duration::from_millis(180));
             #[cfg(target_os = "windows")]
             if let Some(app) = &prev_app {
-                let _ = paste::restore_frontmost(app);
-                // 给目标窗口一点时间真正成为前台，再投递 Ctrl+V。
-                std::thread::sleep(Duration::from_millis(60));
+                // 等待目标窗口确实回到前台后再投递 Ctrl+V；
+                // activate 内部会轮询并在必要时用 AttachThreadInput 强制切换。
+                if paste::restore_frontmost(app) {
+                    std::thread::sleep(Duration::from_millis(80));
+                } else {
+                    log_line(&format!(
+                        "未能把焦点还给「{}」，Ctrl+V 可能投递到其它窗口",
+                        app.name()
+                    ));
+                }
             }
             #[cfg(not(target_os = "windows"))]
             let _ = prev_app;

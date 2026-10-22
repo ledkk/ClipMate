@@ -896,9 +896,12 @@ impl ClipMate {
         // 重新打开时回到中性状态：不保留上次的选中/悬停/展开。
         self.about_open = false;
         self.expanded_row = None;
-        self.rebuild_rows(cx);
         self.selected_row = None;
         self.hovered_row = None;
+        // 每次唤出都清空上一次的搜索输入（含输入撤销历史），避免旧查询
+        // 继续过滤列表，让面板看起来像是“保留着历史输入记录”。
+        self.clear_search_input(cx);
+        self.rebuild_rows(cx);
 
         let focus = self.search.read(cx).focus_handle(cx).clone();
         let handle = self.window_handle;
@@ -912,6 +915,19 @@ impl ClipMate {
             });
         }
         cx.notify();
+    }
+
+    /// 清空搜索框内容及其编辑（撤销）历史。
+    ///
+    /// `InputState::set_value` 不会派发 `InputEvent::Change`，所以调用方需要
+    /// 在之后自行 `rebuild_rows`，否则列表仍会按旧查询过滤。
+    fn clear_search_input(&mut self, cx: &mut Context<Self>) {
+        let search = self.search.clone();
+        if let Some(handle) = self.window_handle {
+            let _ = handle.update(cx, move |_, window, cx| {
+                search.update(cx, |state, cx| state.set_value("", window, cx));
+            });
+        }
     }
 
     fn hide_panel(&mut self, cx: &mut Context<Self>) {

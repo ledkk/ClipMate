@@ -61,6 +61,18 @@ enum Row {
     Entry(usize),
 }
 
+/// 键盘拦截器需要知道的搜索框状态。
+///
+/// 搜索框聚焦且正在主面板里接收输入时，`Home` / `End`、`⌘⌫`、`Esc` 这类
+/// “既是面板快捷键、又是输入框编辑键”的按键应优先按输入框语义处理。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SearchKeyState {
+    /// 搜索框正在接收输入（主面板模式、无浮层、且持有焦点）。
+    pub(crate) editing: bool,
+    /// 搜索框里有内容（含纯空白）。
+    pub(crate) has_text: bool,
+}
+
 /// 设置页展示的存储信息。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StorageInfo {
@@ -928,6 +940,40 @@ impl ClipMate {
                 search.update(cx, |state, cx| state.set_value("", window, cx));
             });
         }
+    }
+
+    /// 供键盘拦截器判断：搜索框当前是否该按“输入框”语义处理按键。
+    pub(crate) fn search_key_state(&self, window: &Window, cx: &App) -> SearchKeyState {
+        let editing = self.mode == ViewMode::Main
+            && !self.about_open
+            && self.search.read(cx).focus_handle(cx).is_focused(window);
+        SearchKeyState {
+            editing,
+            has_text: !self.search.read(cx).value().is_empty(),
+        }
+    }
+
+    /// 清空搜索输入并回到中性列表状态；返回清空前搜索框是否有内容。
+    ///
+    /// `Esc` 在搜索框有内容时用它“先清空、再关面板”，避免直接丢掉面板。
+    /// 调用方直接传入 `Window`：按键拦截器把事件送到这里时，窗口正处在
+    /// 按键分发过程中，不能再走一次窗口更新。
+    pub(crate) fn clear_search_text(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.search.read(cx).value().is_empty() {
+            return false;
+        }
+        let search = self.search.clone();
+        search.update(cx, |state, cx| state.set_value("", window, cx));
+        self.expanded_row = None;
+        self.selected_row = None;
+        self.hovered_row = None;
+        self.rebuild_rows(cx);
+        cx.notify();
+        true
     }
 
     fn hide_panel(&mut self, cx: &mut Context<Self>) {

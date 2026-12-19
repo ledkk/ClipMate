@@ -179,7 +179,12 @@ impl Store {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("创建数据目录失败: {}", parent.display()))?;
         }
-        let blobs = blobs_dir()?;
+        // Blob 目录与数据库放在同一数据目录下，便于自定义数据库路径与测试隔离。
+        let blobs = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("blobs");
         std::fs::create_dir_all(&blobs)
             .with_context(|| format!("创建 Blob 目录失败: {}", blobs.display()))?;
 
@@ -393,7 +398,10 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT id, content, content_type, timestamp, pinned, source_app, ocr_text, hash
              FROM entries
-             WHERE content LIKE ?1 ESCAPE '\\' OR hash LIKE ?1 ESCAPE '\\'
+             WHERE content LIKE ?1 ESCAPE '\\'
+                OR hash LIKE ?1 ESCAPE '\\'
+                OR source_app LIKE ?1 ESCAPE '\\'
+                OR ocr_text LIKE ?1 ESCAPE '\\'
              ORDER BY pinned DESC, timestamp DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![format!("%{escaped}%"), limit as i64], row_to_entry)?;
@@ -481,9 +489,14 @@ impl Store {
     ///
     /// 返回删除的数量。
     pub fn trim_to(&mut self, max: usize) -> Result<usize> {
+        Ok(self.trim_to_ids(max)?.len())
+    }
+
+    /// 与 [`Store::trim_to`] 相同，但返回被删除条目的 id，供内存索引同步移除。
+    pub fn trim_to_ids(&mut self, max: usize) -> Result<Vec<String>> {
         let count = self.count()?;
         if count <= max {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let over = count - max;
         let ids: Vec<String> = {
@@ -493,18 +506,23 @@ impl Store {
             let rows = stmt.query_map(params![over as i64], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut deleted = 0;
+        let mut deleted = Vec::with_capacity(ids.len());
         for id in ids {
             self.delete(&id)?;
-            deleted += 1;
+            deleted.push(id);
         }
         Ok(deleted)
     }
 
     /// 删除超过 `days` 天且未固定的记录。`days == 0` 表示永久保留。
     pub fn purge_older_than(&mut self, days: u32) -> Result<usize> {
+        Ok(self.purge_older_than_ids(days)?.len())
+    }
+
+    /// 与 [`Store::purge_older_than`] 相同，但返回被删除条目的 id。
+    pub fn purge_older_than_ids(&mut self, days: u32) -> Result<Vec<String>> {
         if days == 0 {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let cutoff = now_millis() - days as i64 * 86_400_000;
         let ids: Vec<String> = {
@@ -514,10 +532,10 @@ impl Store {
             let rows = stmt.query_map(params![cutoff], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut deleted = 0;
+        let mut deleted = Vec::with_capacity(ids.len());
         for id in ids {
             self.delete(&id)?;
-            deleted += 1;
+            deleted.push(id);
         }
         Ok(deleted)
     }
@@ -552,7 +570,41 @@ impl Store {
             serde_json::from_str(&text).context("解析导入 JSON 失败")?;
         let mut imported = 0;
         for entry in &entries {
-            self.insert(entry)?;
+            let existing: Option<(String, i64, bool, Option<String>)> = self
+                .conn
+                .query_row(
+                    "SELECT id, timestamp, pinned, source_app FROM entries WHERE hash = ?1",
+                    params![entry.hash],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get::<_, i64>(2)? != 0,
+                            row.get(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((id, ts, pinned, source_app)) = existing {
+                // 合并已有条目：不把较新的本地记录时间回退到旧备份时间，
+                // 同时保留双边的固定状态与已有来源应用。
+                let merged_ts = ts.max(entry.timestamp);
+                let merged_pinned = pinned || entry.pinned;
+                let merged_source = source_app.or_else(|| entry.source_app.clone());
+                self.conn.execute(
+                    "UPDATE entries SET timestamp = ?2, pinned = ?3, source_app = ?4 WHERE id = ?1",
+                    params![id, merged_ts, merged_pinned as i64, merged_source],
+                )?;
+                if let Some(meta) = self.cache.peek(&id).cloned() {
+                    let mut meta = meta;
+                    meta.timestamp = merged_ts;
+                    meta.pinned = merged_pinned;
+                    meta.source_app = merged_source;
+                    self.cache.insert(meta);
+                }
+            } else {
+                self.insert(entry)?;
+            }
             imported += 1;
         }
         Ok(imported)
@@ -713,6 +765,46 @@ mod tests {
         // `%` 被转义，只当作普通字符。
         let r2 = store.search("0%", 10).expect("search");
         assert_eq!(r2.len(), 1);
+    }
+
+    #[test]
+    fn trim_returns_removed_ids_and_keeps_pinned() {
+        let mut store = Store::open_in_memory().expect("store");
+        let old = text_entry("old", 1);
+        let mid = text_entry("mid", 2);
+        let new = text_entry("new", 3);
+        store.insert(&old).expect("insert");
+        store.insert(&mid).expect("insert");
+        store.insert(&new).expect("insert");
+        store.set_pinned(&old.id, true).expect("pin");
+
+        let removed = store.trim_to_ids(2).expect("trim");
+        assert_eq!(removed, vec![mid.id.clone()]);
+        assert_eq!(store.count().expect("count"), 2);
+        assert!(store.get(&old.id).expect("get").is_some());
+    }
+
+    #[test]
+    fn import_merges_without_rolling_back_newer_timestamp() {
+        let mut store = Store::open_in_memory().expect("store");
+        let mut current = text_entry("same", 500);
+        store.insert(&current).expect("insert");
+        store.set_pinned(&current.id, false).expect("pin");
+
+        let mut imported = text_entry("same", 100);
+        imported.pinned = true;
+        let path = std::env::temp_dir().join(format!(
+            "clipmate-import-test-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, serde_json::to_string(&vec![imported]).unwrap()).unwrap();
+        let n = store.import_from_json(&path).expect("import");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(n, 1);
+        let got = store.get(&current.id).expect("get").expect("some");
+        assert_eq!(got.timestamp, 500, "导入旧备份不应让本地较新记录时间回退");
+        assert!(got.pinned, "导入应合并固定状态");
+        current.pinned = true;
     }
 
     #[test]

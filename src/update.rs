@@ -86,19 +86,22 @@ pub fn is_newer(remote: &str, current: &str) -> bool {
     }
 }
 
-/// 从资产列表中挑选当前平台的安装包（优先可自动安装的归档格式）。
+/// 从资产列表中挑选当前平台**可自动安装**的安装包。
+///
+/// 只返回与各平台安装逻辑真正匹配的扩展名，避免选中 `.dmg` / `setup.exe`
+/// 等无法静默替换的包后误报“已更新”并退出应用。
 pub fn select_asset(assets: &[Asset]) -> Option<&Asset> {
     if PLATFORM_KEY.is_empty() {
         return None;
     }
-    let preferred: &[&str] = if cfg!(target_os = "macos") {
-        &[".zip", ".dmg"]
+    let supported: &[&str] = if cfg!(target_os = "macos") {
+        &[".zip"]
     } else if cfg!(target_os = "windows") {
         &[".zip"]
     } else {
-        &[".tar.gz", ".zip"]
+        &[".tar.gz"]
     };
-    for ext in preferred {
+    for ext in supported {
         if let Some(asset) = assets
             .iter()
             .find(|a| a.name.contains(PLATFORM_KEY) && a.name.ends_with(ext))
@@ -106,7 +109,7 @@ pub fn select_asset(assets: &[Asset]) -> Option<&Asset> {
             return Some(asset);
         }
     }
-    assets.iter().find(|a| a.name.contains(PLATFORM_KEY))
+    None
 }
 
 /// 在后台线程执行「检查 → 下载 → 安装」，并通过 `tx` 汇报进度。
@@ -290,11 +293,8 @@ fn install(file: &Path, name: &str) -> Result<()> {
 #[cfg(target_os = "macos")]
 fn install_macos(file: &Path, name: &str) -> Result<()> {
     if name.ends_with(".dmg") {
-        Command::new("open")
-            .arg(file)
-            .status()
-            .context("打开 DMG 失败")?;
-        return Ok(());
+        let _ = Command::new("open").arg(file).status();
+        anyhow::bail!("DMG 无法自动替换应用，已为你打开，请手动拖入「应用程序」完成更新");
     }
 
     let exe = std::env::current_exe().context("获取当前可执行文件路径失败")?;
@@ -640,6 +640,17 @@ mod tests {
         assert!(picked.name.contains(PLATFORM_KEY));
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         assert!(picked.name.ends_with(".zip"));
+    }
+
+    #[test]
+    fn ignores_assets_that_cannot_be_installed_automatically() {
+        let assets = vec![Asset {
+            name: format!("ClipMate-0.2.0-{PLATFORM_KEY}.dmg"),
+            url: "a".into(),
+        }];
+        if cfg!(target_os = "macos") {
+            assert!(select_asset(&assets).is_none());
+        }
     }
 
     /// 手动网络验证（默认忽略）。

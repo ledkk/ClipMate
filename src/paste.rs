@@ -164,11 +164,16 @@ mod win {
     pub fn send_ctrl_v() -> Result<()> {
         press(VK_CONTROL, false)?;
         std::thread::sleep(Duration::from_millis(15));
-        press(VK_V, false)?;
-        press(VK_V, true)?;
+        let v_down = press(VK_V, false);
+        if let Err(err) = v_down {
+            // 主键投递失败时必须释放 Ctrl，避免系统残留修饰键处于按下状态。
+            let _ = press(VK_CONTROL, true);
+            return Err(err);
+        }
+        let v_up = press(VK_V, true);
         std::thread::sleep(Duration::from_millis(15));
-        press(VK_CONTROL, true)?;
-        Ok(())
+        let ctrl_up = press(VK_CONTROL, true);
+        v_up.and(ctrl_up)
     }
 
     /// 投递单个按键事件。
@@ -326,7 +331,12 @@ mod win {
         let path = String::from_utf16_lossy(&buf[..len as usize]);
         // 只保留文件名（C:\...\ClipMate.exe -> ClipMate）。
         let file = path.rsplit(['\\', '/']).next().unwrap_or(&path);
-        let stem = file.strip_suffix(".exe").unwrap_or(file);
+        let stem =
+            if file.len() >= 4 && file.as_bytes()[file.len() - 4..].eq_ignore_ascii_case(b".exe") {
+                &file[..file.len() - 4]
+            } else {
+                file
+            };
         if stem.is_empty() {
             None
         } else {

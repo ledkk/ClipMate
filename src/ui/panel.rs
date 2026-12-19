@@ -286,10 +286,16 @@ impl ClipMate {
 
         let mut changed = false;
 
-        // 1) 剪贴板捕获事件。
+        // 1) 剪贴板捕获事件。插入/裁剪会改变内存索引下标，先按 id 记住当前选中与展开项。
+        let (prev_selected_id, prev_expanded_id) = self.selection_ids();
+        let mut captured = false;
         while let Ok(event) = self.capture_rx.try_recv() {
             self.handle_capture(event);
-            changed = true;
+            captured = true;
+        }
+        if captured {
+            self.rebuild_rows_with_ids(prev_selected_id, prev_expanded_id, cx);
+            cx.notify();
         }
 
         // 2) 检查更新线程的事件。
@@ -547,39 +553,69 @@ impl ClipMate {
 
         match self.store.insert(&entry) {
             Ok(result) => {
-                let blob = if entry.content_type == ContentType::Image {
-                    Some(self.store.blobs_dir().join(&entry.content))
+                // 去重命中时使用数据库中既有条目的权威元数据（保留其固定状态、
+                // 来源应用与 OCR 文本），避免用新条目覆盖成未固定状态。
+                let stored = self.store.get(&result.id).ok().flatten();
+                let meta_source = stored.as_ref().unwrap_or(&entry);
+                let blob = if meta_source.content_type == ContentType::Image {
+                    Some(self.store.blobs_dir().join(&meta_source.content))
                 } else {
                     None
                 };
-                let mut meta = ClipboardEntryMeta::from_entry(&entry, blob);
-                // 去重命中时实际 id 是既有条目的。
-                meta.id = result.id;
+                let meta = ClipboardEntryMeta::from_entry(meta_source, blob);
                 self.index.insert(meta);
-                let _ = self.store.trim_to(self.config.max_entries);
+                match self.store.trim_to_ids(self.config.max_entries) {
+                    Ok(removed) => self.forget_entries(&removed),
+                    Err(err) => log_line(&format!("裁剪历史失败: {err:#}")),
+                }
             }
             Err(err) => log_line(&format!("写入条目失败: {err:#}")),
         }
     }
 
+    /// 从内存索引及相关缓存中移除已从数据库删除的条目。
+    fn forget_entries(&mut self, ids: &[String]) {
+        for id in ids {
+            self.index.remove(id);
+            self.image_cache.borrow_mut().remove(id);
+            let mut cache = self.expand_text_cache.borrow_mut();
+            if cache.as_ref().is_some_and(|(cached, _)| cached == id) {
+                *cache = None;
+            }
+        }
+    }
+
+    /// 当前选中/展开行对应的条目 id，用于在索引变化后恢复定位。
+    fn selection_ids(&self) -> (Option<String>, Option<String>) {
+        let id_at = |row: Option<usize>| -> Option<String> {
+            let row = row?;
+            match self.rows.get(row)? {
+                Row::Entry(mi) => self.index.meta_at(*mi).map(|m| m.id.clone()),
+                Row::Group(_) => None,
+            }
+        };
+        (id_at(self.selected_row), id_at(self.expanded_row))
+    }
+
     /// 重新计算结果并生成行序列（分组分隔 + 条目）。
     fn rebuild_rows(&mut self, cx: &App) {
+        let (selected_id, expanded_id) = self.selection_ids();
+        self.rebuild_rows_with_ids(selected_id, expanded_id, cx);
+    }
+
+    /// 按条目 id 保留选中/展开状态并重建行序列。
+    fn rebuild_rows_with_ids(
+        &mut self,
+        prev_selected_id: Option<String>,
+        prev_expanded_id: Option<String>,
+        cx: &App,
+    ) {
         let query = self.search.read(cx).value().to_string();
         let result: Vec<usize> = if query.trim().is_empty() {
             (0..self.index.len()).collect()
         } else {
             self.index.search(&query, None, 2000)
         };
-
-        // 记住当前选中/展开项的 meta 下标，重建后尽量保持。
-        let prev_selected = self.selected_row.and_then(|r| match self.rows.get(r) {
-            Some(Row::Entry(mi)) => Some(*mi),
-            _ => None,
-        });
-        let prev_expanded = self.expanded_row.and_then(|r| match self.rows.get(r) {
-            Some(Row::Entry(mi)) => Some(*mi),
-            _ => None,
-        });
 
         let now = self.now_ms;
         let mut rows = Vec::with_capacity(result.len() + 4);
@@ -602,15 +638,24 @@ impl ClipMate {
             rows.push(Row::Entry(mi));
         }
 
+        let find_id = |rows: &[Row], id: &str| -> Option<usize> {
+            rows.iter().position(|row| match row {
+                Row::Entry(mi) => self.index.meta_at(*mi).is_some_and(|meta| meta.id == id),
+                Row::Group(_) => false,
+            })
+        };
+
         // 仅“保留”已有选中项，不再默认选中第一条——保证重新打开时是中性状态。
-        self.selected_row = prev_selected.and_then(|mi| {
-            rows.iter()
-                .position(|r| matches!(r, Row::Entry(m) if *m == mi))
-        });
-        self.expanded_row = prev_expanded.and_then(|mi| {
-            rows.iter()
-                .position(|r| matches!(r, Row::Entry(m) if *m == mi))
-        });
+        let selected_row = prev_selected_id
+            .as_deref()
+            .and_then(|id| find_id(&rows, id));
+        let expanded_row = prev_expanded_id
+            .as_deref()
+            .and_then(|id| find_id(&rows, id));
+
+        self.rows = rows;
+        self.selected_row = selected_row;
+        self.expanded_row = expanded_row;
         // 展开项若已不再可展开则收起。
         if let Some(row) = self.expanded_row
             && !self.is_row_expandable(row)
@@ -618,7 +663,6 @@ impl ClipMate {
             self.expanded_row = None;
         }
 
-        self.rows = rows;
         self.apply_row_sizes();
         self.total_count = self.store.count().unwrap_or(0);
     }
@@ -833,6 +877,9 @@ impl ClipMate {
                 let path = self.store.blobs_dir().join(&entry.content);
                 match std::fs::read(&path) {
                     Ok(bytes) => {
+                        if let Some(capture) = &self.capture {
+                            capture.ignore_next_hash(hash_bytes(&bytes));
+                        }
                         let image = Image::from_bytes(ImageFormat::Png, bytes);
                         cx.write_to_clipboard(ClipboardItem::new_image(&image));
                     }
@@ -843,6 +890,9 @@ impl ClipMate {
                 }
             }
             _ => {
+                if let Some(capture) = &self.capture {
+                    capture.ignore_next_hash(storage::hash_content(&entry.content));
+                }
                 cx.write_to_clipboard(ClipboardItem::new_string(entry.content.clone()));
             }
         }
@@ -871,7 +921,9 @@ impl ClipMate {
             }
             #[cfg(not(target_os = "windows"))]
             let _ = prev_app;
-            let _ = paste::simulate_paste();
+            if let Err(err) = paste::simulate_paste() {
+                log_line(&format!("模拟粘贴按键失败: {err:#}"));
+            }
         });
     }
 
@@ -985,7 +1037,12 @@ impl ClipMate {
 
     /// 打开设置页。
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            // 从托盘/后台直接进设置时同样记住此前前台应用，返回主面板粘贴时可还原焦点。
+            self.prev_app = paste::remember_frontmost();
+        }
         self.visible = true;
+        self.about_open = false;
         self.refresh_storage_info();
         self.mode = ViewMode::Settings;
         self.recording_hotkey = false;
@@ -1016,6 +1073,7 @@ impl ClipMate {
         let _ = self.config.save();
 
         theme::apply(&self.config, None, cx);
+        crate::platform::apply_autostart(self.config.autostart);
 
         let target = size(px(self.config.panel_width), px(self.config.panel_height));
         if let Some(handle) = self.window_handle {
@@ -1023,9 +1081,19 @@ impl ClipMate {
         }
 
         self.restart_capture();
-        let _ = self.store.purge_older_than(self.config.retention_days);
+        let (prev_selected_id, prev_expanded_id) = self.selection_ids();
+        let mut removed = Vec::new();
+        match self.store.purge_older_than_ids(self.config.retention_days) {
+            Ok(ids) => removed.extend(ids),
+            Err(err) => log_line(&format!("清理过期记录失败: {err:#}")),
+        }
+        match self.store.trim_to_ids(self.config.max_entries) {
+            Ok(ids) => removed.extend(ids),
+            Err(err) => log_line(&format!("裁剪历史失败: {err:#}")),
+        }
+        self.forget_entries(&removed);
         self.refresh_storage_info();
-        self.rebuild_rows(cx);
+        self.rebuild_rows_with_ids(prev_selected_id, prev_expanded_id, cx);
         cx.notify();
     }
 
@@ -1239,40 +1307,60 @@ impl ClipMate {
     }
 
     fn on_toggle_pin(&mut self, _: &TogglePin, _: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != ViewMode::Main || self.about_open {
+            return;
+        }
         let Some(meta) = self.selected_meta() else {
             return;
         };
         let pinned = !meta.pinned;
         let id = meta.id.clone();
-        let _ = self.store.set_pinned(&id, pinned);
+        if let Err(err) = self.store.set_pinned(&id, pinned) {
+            log_line(&format!("更新固定状态失败: {err:#}"));
+            return;
+        }
+        let (prev_selected_id, prev_expanded_id) = self.selection_ids();
         self.index.set_pinned(&id, pinned);
-        self.rebuild_rows(cx);
-        // 固定会移动分组，重建后重新定位到同一条目。
+        // 固定会移动分组，重建后按 id 重新定位选中/展开项。
+        self.rebuild_rows_with_ids(prev_selected_id, prev_expanded_id, cx);
         self.selected_row = self.row_of_meta(&id);
         cx.notify();
     }
 
     fn on_delete_selected(&mut self, _: &DeleteSelected, _: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != ViewMode::Main || self.about_open {
+            return;
+        }
         let Some(meta) = self.selected_meta() else {
             return;
         };
         let old_row = self.selected_row.unwrap_or(0);
-        let _ = self.store.delete(&meta.id);
+        if let Err(err) = self.store.delete(&meta.id) {
+            log_line(&format!("删除条目失败: {err:#}"));
+            return;
+        }
+        let (_, prev_expanded_id) = self.selection_ids();
         self.index.remove(&meta.id);
-        self.image_cache.borrow_mut().remove(&meta.id);
-        self.rebuild_rows(cx);
+        self.forget_entries(std::slice::from_ref(&meta.id));
+        self.rebuild_rows_with_ids(None, prev_expanded_id, cx);
         // 删除后落到相邻条目，方便连续删除。
         self.selected_row = self.nearest_entry_row(old_row);
         cx.notify();
     }
 
     fn on_clear_history(&mut self, _: &ClearHistory, _: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != ViewMode::Main || self.about_open {
+            return;
+        }
         self.clear_history(false, cx);
     }
 
     /// 清空历史。`include_pinned = true` 时连固定项一起删除。
     pub(crate) fn clear_history(&mut self, include_pinned: bool, cx: &mut Context<Self>) {
-        let _ = self.store.clear(!include_pinned);
+        if let Err(err) = self.store.clear(!include_pinned) {
+            log_line(&format!("清空历史失败: {err:#}"));
+            return;
+        }
         let remaining: Vec<ClipboardEntryMeta> = self
             .index
             .metas()

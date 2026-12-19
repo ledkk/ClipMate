@@ -164,8 +164,7 @@ impl ClipMate {
             Some("系统启动时自动运行 ClipMate"),
             self.switch(cx, "sw-autostart", self.config.autostart, |this, v, cx| {
                 this.config.autostart = v;
-                let _ = this.config.save();
-                cx.notify();
+                this.apply_settings(cx);
             }),
             cx,
         ));
@@ -614,6 +613,9 @@ impl ClipMate {
             self.button(cx, "重置", true, |this, cx| {
                 this.config = Config::default();
                 this.apply_settings(cx);
+                // 配置恢复默认后同步重新注册默认全局热键，避免“界面显示默认、实际仍是旧键”。
+                let default_hotkey = this.config.hotkey.clone();
+                let _ = this.apply_hotkey(&default_hotkey);
             }),
             cx,
         ));

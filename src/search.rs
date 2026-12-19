@@ -59,15 +59,15 @@ impl SearchIndex {
         }
     }
 
-    /// 增量插入一条（放在最前，保持与存储层“最新在前”一致）。
+    /// 增量插入一条，并保持“固定优先 + 时间倒序”的列表顺序。
     pub fn insert(&mut self, meta: ClipboardEntryMeta) {
-        // 若已存在同 id，先移除。
+        // 若已存在同 id，先移除旧副本。
         if let Some(pos) = self.metas.iter().position(|m| m.id == meta.id) {
-            self.remove_at(pos);
+            self.metas.remove(pos);
+            self.texts.remove(pos);
         }
-        self.metas.insert(0, meta);
-        self.texts.insert(0, searchable_text(&self.metas[0]));
-        self.reindex_token_positions();
+        self.metas.push(meta);
+        self.resort();
     }
 
     /// 更新某条的固定状态，并重新按“固定优先 + 时间倒序”排序。
@@ -203,8 +203,8 @@ impl SearchIndex {
         if let Some(list) = self.tokens.get(term) {
             out.extend_from_slice(list);
         }
-        // 前缀命中：token 以 term 开头。
-        if term.len() >= 2 {
+        // 前缀命中：token 以 term 开头（单字符查询同样适用）。
+        if !term.is_empty() {
             for token in self.token_set.range(term.to_string()..) {
                 if !token.starts_with(term) {
                     break;
@@ -243,12 +243,10 @@ impl SearchIndex {
             score += 1_000_000;
         }
         for term in terms {
-            if text
-                .split(|c: char| !c.is_alphanumeric())
-                .any(|w| w == term)
-            {
+            let mut words = text.split(|c: char| !c.is_alphanumeric());
+            if words.clone().any(|w| w == term) {
                 score += 40;
-            } else if self.token_set.contains(term_placeholder(term).as_str()) {
+            } else if words.any(|w| w.starts_with(term.as_str())) {
                 score += 25;
             } else if text.contains(term.as_str()) {
                 score += 12;
@@ -258,11 +256,6 @@ impl SearchIndex {
         }
         score
     }
-}
-
-/// 占位：前缀命中判定已在候选阶段完成，这里只按子串近似加分。
-fn term_placeholder(term: &str) -> String {
-    term.to_string()
 }
 
 /// 生成用于索引的小写文本。
@@ -437,6 +430,27 @@ mod tests {
         let id = idx.meta_at(0).map(|m| m.id.clone()).unwrap();
         idx.remove(&id);
         assert_eq!(idx.len(), 1);
+    }
+
+    #[test]
+    fn incremental_insert_keeps_pinned_first() {
+        let mut idx = SearchIndex::new();
+        idx.rebuild(vec![meta("pinned note", 1, true), meta("old", 2, false)]);
+        idx.insert(meta("fresh", 3, false));
+        let order = idx.filtered_order(None);
+        assert_eq!(idx.meta_at(order[0]).map(|m| m.pinned), Some(true));
+        assert_eq!(
+            idx.meta_at(order[0]).map(|m| m.preview.as_str()),
+            Some("pinned note")
+        );
+    }
+
+    #[test]
+    fn single_char_prefix_matches() {
+        let mut idx = SearchIndex::new();
+        idx.rebuild(vec![meta("abcdef", 1, false), meta("xyz", 2, false)]);
+        let r = idx.search("a", None, 10);
+        assert_eq!(r, vec![0]);
     }
 
     #[test]

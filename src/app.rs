@@ -32,6 +32,8 @@ pub fn run() -> Result<()> {
 
         let config = Config::load();
         theme::apply(&config, None, cx);
+        // 同步开机自启状态（应用位置变化后也能刷新自启路径）。
+        crate::platform::apply_autostart(config.autostart);
 
         // 默认常驻后台：不显示 Dock 图标、不进入 Cmd+Tab。
         if !config.show_in_dock {
@@ -75,6 +77,7 @@ pub fn run() -> Result<()> {
             ..Default::default()
         };
 
+        let start_visible = !config.start_hidden;
         let config_for_view = config.clone();
         let result = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| ClipMate::new(window, cx, store, config_for_view, hotkeys))
@@ -87,6 +90,9 @@ pub fn run() -> Result<()> {
                 view.update(cx, |app, cx| {
                     app.set_window_handle(handle);
                     app.start_pump(cx);
+                    if start_visible {
+                        app.show_panel(cx);
+                    }
                 });
             }
             Err(err) => {
@@ -184,7 +190,7 @@ fn key_intent(mods: KeyMods, key: &str, search: SearchKeyState) -> KeyIntent {
     let plain = !mods.other && !mods.shift && !mods.secondary;
 
     // Esc：搜索框有内容时先清空搜索（面板保持打开），再按一次才关闭。
-    if plain && key == "escape" {
+    if plain && !mods.alt && key == "escape" {
         return if search.editing && search.has_text {
             KeyIntent::ClearSearch
         } else {

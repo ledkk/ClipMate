@@ -108,13 +108,13 @@ pub fn entry_row(
         }
     };
 
-    // 尾部：固定图钉 + 悬停时淡入的来源徽标。
-    let mut trailer = h_flex().gap_2().flex_shrink_0().opacity(meta_alpha);
+    // 尾部：固定图钉（始终可见） + 悬停/选中时淡入的来源徽标。
+    let mut trailer = h_flex().gap_2().flex_shrink_0();
     if meta.pinned {
         trailer = trailer.child(div().text_xs().child("📌"));
     }
     if show_source && let Some(app) = meta.source_app.as_deref() {
-        trailer = trailer.child(source_badge(app, cx));
+        trailer = trailer.child(div().opacity(meta_alpha).child(source_badge(app, cx)));
     }
 
     // 缩略态头部行。

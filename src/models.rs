@@ -279,7 +279,10 @@ impl ClipboardEntryMeta {
 
 /// 把任意文本压成单行预览：折叠空白、去掉多余控制字符、按字符截断。
 pub fn make_preview(content: &str, max_chars: usize) -> String {
-    let mut out = String::with_capacity(content.len().min(max_chars * 4));
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut collapsed = String::with_capacity(content.len());
     let mut last_was_space = false;
     for ch in content.chars() {
         let ch = match ch {
@@ -295,13 +298,15 @@ pub fn make_preview(content: &str, max_chars: usize) -> String {
         } else {
             last_was_space = false;
         }
-        out.push(ch);
-        if out.chars().count() >= max_chars {
-            out.push('…');
-            break;
-        }
+        collapsed.push(ch);
     }
-    out.trim().to_string()
+    let collapsed = collapsed.trim();
+    let count = collapsed.chars().count();
+    if count <= max_chars {
+        return collapsed.to_string();
+    }
+    let kept: String = collapsed.chars().take(max_chars).collect();
+    format!("{}…", kept.trim_end())
 }
 
 /// 列表中的时间分组。
@@ -326,15 +331,18 @@ impl TimeGroup {
     /// 根据条目时间戳（毫秒）与“现在”进行归类。
     ///
     /// 这里用本地日历天边界，而不是“距今 24 小时”，
-    /// 更符合用户对“今天/昨天”的直觉。
+    /// 更符合用户对“今天/昨天”的直觉，也能正确处理夏令时切换日。
     pub fn of(timestamp_ms: i64, now_ms: i64) -> Self {
-        let day = 86_400_000_i64;
-        // 以本地时区把时间戳归一到当地零点。
-        let ts_day = local_day_start(timestamp_ms);
-        let now_day = local_day_start(now_ms);
-        if ts_day >= now_day {
+        let Some(ts_date) = local_date(timestamp_ms) else {
+            return TimeGroup::Today;
+        };
+        let Some(now_date) = local_date(now_ms) else {
+            return TimeGroup::Today;
+        };
+        let days = now_date.signed_duration_since(ts_date).num_days();
+        if days <= 0 {
             TimeGroup::Today
-        } else if now_day - ts_day <= day {
+        } else if days == 1 {
             TimeGroup::Yesterday
         } else {
             TimeGroup::Earlier
@@ -352,17 +360,27 @@ impl TimeGroup {
     }
 }
 
+/// 把 Unix 毫秒时间戳转换为本地时区下的日历日期。
+fn local_date(timestamp_ms: i64) -> Option<chrono::NaiveDate> {
+    use chrono::{DateTime, Local};
+    DateTime::from_timestamp_millis(timestamp_ms).map(|dt| dt.with_timezone(&Local).date_naive())
+}
+
 /// 返回给定 Unix 毫秒时间戳所在“本地日”的零点毫秒值。
-///
-/// 纯 std 实现：先用 `localtime` 语义把时间戳拆成 UTC 日、再根据当前
-/// 时区偏移校正。为了避免依赖 chrono，这里用整数运算近似处理。
-/// 对于跨时区/夏令时的极端边界，误差不超过一小时，仅影响分组圆点，
-/// 不会造成数据错误。
 pub fn local_day_start(timestamp_ms: i64) -> i64 {
-    let secs = timestamp_ms.div_euclid(1000);
-    let days = secs.div_euclid(86_400);
-    // 以 UTC 天为基准返回当天零点，再交给调用方按需校正。
-    days * 86_400_000
+    use chrono::{Local, TimeZone};
+    let Some(date) = local_date(timestamp_ms) else {
+        let secs = timestamp_ms.div_euclid(1000);
+        return secs.div_euclid(86_400) * 86_400_000;
+    };
+    let Some(naive) = date.and_hms_opt(0, 0, 0) else {
+        return timestamp_ms;
+    };
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or(timestamp_ms)
 }
 
 #[cfg(test)]
@@ -416,6 +434,12 @@ mod tests {
         assert_eq!(p, "a b c");
         let p2 = make_preview("abcdef", 3);
         assert_eq!(p2, "abc…");
+        // 恰好等于上限时不应追加省略号。
+        assert_eq!(make_preview("abc", 3), "abc");
+        assert_eq!(make_preview("  abc  ", 3), "abc");
+        assert_eq!(make_preview("abc", 0), "");
+        // 末尾空白不参与截断计数。
+        assert_eq!(make_preview("ab   ", 2), "ab");
     }
 
     #[test]

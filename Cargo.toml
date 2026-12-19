@@ -29,6 +29,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # Platform paths
 dirs = "5"
 
+# Local timezone calendar-day grouping
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
 # Global hotkeys
 global-hotkey = "0.6"
 

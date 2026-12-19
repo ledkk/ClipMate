@@ -48,6 +48,8 @@ pub struct CaptureConfig {
     pub debounce: Duration,
     /// 敏感应用名（小写子串匹配）。
     pub sensitive_apps: Vec<String>,
+    /// 用户配置的应用黑名单（大小写不敏感子串匹配）。
+    pub blacklist_apps: Vec<String>,
     /// 是否启用密码管理器过滤。
     pub password_filter: bool,
     /// 是否记录纯文本。
@@ -62,6 +64,7 @@ impl Default for CaptureConfig {
             poll_interval: Duration::from_millis(350),
             debounce: Duration::from_millis(200),
             sensitive_apps: default_sensitive_apps(),
+            blacklist_apps: Vec::new(),
             password_filter: true,
             capture_text: true,
             capture_image: true,
@@ -74,6 +77,7 @@ impl CaptureConfig {
     pub fn from_app_config(config: &crate::config::Config) -> Self {
         Self {
             sensitive_apps: config.sensitive_apps.clone(),
+            blacklist_apps: config.blacklist_apps.clone(),
             password_filter: config.password_filter,
             capture_text: config.capture_text,
             capture_image: config.capture_image,
@@ -119,6 +123,9 @@ pub struct CaptureHandle {
     /// AppKit 的 `NSWorkspace` 只能在主线程安全调用，因此捕获线程不直接查询，
     /// 而是读取这里由 UI 线程写入的缓存。
     frontmost: Arc<Mutex<Option<String>>>,
+    /// 由本应用写回剪贴板的内容哈希；捕获线程读到相同哈希时忽略一次，
+    /// 避免「粘贴后又被当作新复制」反复刷新时间戳或改错来源应用。
+    ignore_hash: Arc<Mutex<Option<String>>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -128,16 +135,23 @@ impl CaptureHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let frontmost: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let ignore_hash: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         let thread_stop = stop.clone();
         let thread_paused = paused.clone();
         let thread_frontmost = frontmost.clone();
+        let thread_ignore_hash = ignore_hash.clone();
         let handle = thread::Builder::new()
             .name("clipmate-capture".into())
             .spawn(move || {
-                if let Err(err) =
-                    capture_loop(config, tx, thread_stop, thread_paused, thread_frontmost)
-                {
+                if let Err(err) = capture_loop(
+                    config,
+                    tx,
+                    thread_stop,
+                    thread_paused,
+                    thread_frontmost,
+                    thread_ignore_hash,
+                ) {
                     log_line(&format!("捕获线程退出: {err:#}"));
                 }
             })
@@ -147,6 +161,7 @@ impl CaptureHandle {
             stop,
             paused,
             frontmost,
+            ignore_hash,
             join: Some(handle),
         })
     }
@@ -155,6 +170,13 @@ impl CaptureHandle {
     pub fn set_frontmost(&self, name: Option<String>) {
         if let Ok(mut slot) = self.frontmost.lock() {
             *slot = name;
+        }
+    }
+
+    /// 忽略下一次捕获到指定哈希的内容（由本应用主动写入剪贴板时调用）。
+    pub fn ignore_next_hash(&self, hash: String) {
+        if let Ok(mut slot) = self.ignore_hash.lock() {
+            *slot = Some(hash);
         }
     }
 
@@ -192,19 +214,21 @@ fn capture_loop(
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     frontmost: Arc<Mutex<Option<String>>>,
+    ignore_hash: Arc<Mutex<Option<String>>>,
 ) -> Result<()> {
     let mut clipboard = arboard::Clipboard::new().context("初始化系统剪贴板失败")?;
 
-    // 已提交内容的哈希，用于避免重复事件。
+    // 最近一次忽略/提交内容的哈希：仅在无法获取变更序号的平台用于去重。
     let mut committed_hash: Option<String> = None;
     // 待防抖的内容。
     let mut pending: Option<Pending> = None;
-    // macOS: 上次看到的 changeCount。
+    // macOS / Windows: 上次看到的 changeCount / sequence number。
     let mut last_change = current_change_token();
 
     while !stop.load(Ordering::Relaxed) {
         // 1) 变化检测。
         let token = current_change_token();
+        let has_change_token = token.is_some();
         let changed = match (token, last_change) {
             (Some(now), Some(prev)) => now != prev,
             // 无法获取 changeCount 的平台：每次都尝试读取，靠哈希去重。
@@ -212,17 +236,32 @@ fn capture_loop(
         };
         last_change = token.or(last_change);
 
-        if changed && !paused.load(Ordering::Relaxed) {
+        if paused.load(Ordering::Relaxed) {
+            // 暂停期间产生的待提交内容不应在恢复后补录。
+            pending = None;
+        } else if changed {
             match read_clipboard(&mut clipboard, config.capture_text, config.capture_image) {
                 Ok(Some((hash, payload))) => {
-                    // 敏感过滤：复制来源是密码管理器则完全忽略。
+                    // 敏感/黑名单过滤：复制来源命中名单则完全忽略。
                     let app = frontmost.lock().ok().and_then(|slot| slot.clone());
                     let sensitive = config.password_filter
                         && is_sensitive_app(app.as_deref(), &config.sensitive_apps);
-                    if sensitive || app.as_deref() == Some("ClipMate") {
+                    let blocked = sensitive
+                        || is_sensitive_app(app.as_deref(), &config.blacklist_apps)
+                        || app
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("ClipMate"));
+                    let self_written = take_ignored_hash(&ignore_hash, &hash);
+                    if blocked || self_written {
+                        // 记录该哈希，避免无变更序号平台下一轮再次读取到同一内容。
                         committed_hash = Some(hash);
                         pending = None;
-                    } else if committed_hash.as_deref() != Some(hash.as_str()) {
+                    } else if !has_change_token && committed_hash.as_deref() == Some(hash.as_str())
+                    {
+                        // 平台无法感知变化序号：同一内容不重复上报，但必须清掉旧 pending，
+                        // 否则剪贴板已回到旧内容时仍会提交过期事件。
+                        pending = None;
+                    } else {
                         // 2) 防抖：新内容重置计时；相同内容累计稳定时间。
                         match &pending {
                             Some(p) if p.hash == hash => {}
@@ -237,7 +276,10 @@ fn capture_loop(
                         }
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    // 剪贴板已变为空/不支持的格式，丢弃待提交的旧内容。
+                    pending = None;
+                }
                 Err(err) => log_line(&format!("读取剪贴板失败: {err:#}")),
             }
         }
@@ -262,6 +304,15 @@ fn capture_loop(
     }
 
     Ok(())
+}
+
+/// 若 `hash` 命中本应用主动写入的待忽略哈希，则消费它并返回 `true`。
+fn take_ignored_hash(slot: &Mutex<Option<String>>, hash: &str) -> bool {
+    if let Ok(mut guard) = slot.lock() {
+        // 一次剪贴板变化只消费一次忽略标记，避免旧标记误伤之后的正常复制。
+        return guard.take().as_deref() == Some(hash);
+    }
+    false
 }
 
 /// 读取当前剪贴板，返回 (hash, payload)。空内容返回 `Ok(None)`。
@@ -344,6 +395,13 @@ mod tests {
         assert!(is_sensitive_app(Some("KeePassXC"), &list));
         assert!(!is_sensitive_app(Some("Safari"), &list));
         assert!(!is_sensitive_app(None, &list));
+    }
+
+    #[test]
+    fn ignored_hash_is_consumed_once() {
+        let slot = Mutex::new(Some("abc".to_string()));
+        assert!(take_ignored_hash(&slot, "abc"));
+        assert!(!take_ignored_hash(&slot, "abc"));
     }
 
     #[test]

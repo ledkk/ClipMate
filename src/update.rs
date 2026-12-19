@@ -94,12 +94,10 @@ pub fn select_asset(assets: &[Asset]) -> Option<&Asset> {
     if PLATFORM_KEY.is_empty() {
         return None;
     }
-    let supported: &[&str] = if cfg!(target_os = "macos") {
-        &[".zip"]
-    } else if cfg!(target_os = "windows") {
-        &[".zip"]
-    } else {
+    let supported: &[&str] = if cfg!(target_os = "linux") {
         &[".tar.gz"]
+    } else {
+        &[".zip"]
     };
     for ext in supported {
         if let Some(asset) = assets

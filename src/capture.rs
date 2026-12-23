@@ -110,8 +110,8 @@ pub fn default_sensitive_apps() -> Vec<String> {
 /// 判断前台应用是否命中敏感名单（大小写不敏感的子串匹配）。
 pub fn is_sensitive_app(app: Option<&str>, list: &[String]) -> bool {
     let Some(app) = app else { return false };
-    let lower = app.to_ascii_lowercase();
-    list.iter().any(|s| lower.contains(&s.to_ascii_lowercase()))
+    let lower = app.to_lowercase();
+    list.iter().any(|s| lower.contains(&s.to_lowercase()))
 }
 
 /// 捕获线程的控制句柄。
@@ -395,6 +395,11 @@ mod tests {
         assert!(is_sensitive_app(Some("KeePassXC"), &list));
         assert!(!is_sensitive_app(Some("Safari"), &list));
         assert!(!is_sensitive_app(None, &list));
+        // Unicode 非 ASCII 大小写不敏感匹配。
+        assert!(is_sensitive_app(
+            Some("Секретный Менеджер"),
+            &["секретный".to_string()]
+        ));
     }
 
     #[test]

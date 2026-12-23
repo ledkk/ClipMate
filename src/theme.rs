@@ -153,6 +153,7 @@ fn apply_latte(c: &mut ThemeColor) {
     c.title_bar_border = surface0;
     c.status_bar = base;
     c.status_bar_border = surface0;
+    c.overlay = h(0x000000);
     c.danger = red;
     c.red = red;
     c.green = green;

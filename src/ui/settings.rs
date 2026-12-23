@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -40,11 +41,6 @@ impl SettingsSection {
         (SettingsSection::Data, "💾", "数据"),
     ];
 }
-
-/// 点击“添加应用”时可选的候选名单。
-const BLACKLIST_CANDIDATES: [&str; 8] = [
-    "Terminal", "Messages", "Notes", "Photos", "Mail", "Slack", "Discord", "Xcode",
-];
 
 impl ClipMate {
     /// 渲染设置页。
@@ -338,34 +334,78 @@ impl ClipMate {
         }
         out.push(v_flex().w_full().gap_1().children(chips).into_any_element());
 
-        out.push(
-            div()
-                .mt_2()
-                .id("add-blacklist")
-                .h(px(28.0))
-                .px_4()
-                .flex()
-                .items_center()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(colors.border)
-                .bg(colors.muted)
-                .text_xs()
-                .text_color(colors.muted_foreground)
-                .hover(|s| s.border_color(colors.primary).text_color(colors.primary))
-                .child("+ 添加应用")
-                .on_click(cx.listener(|this, _e, _w, cx| {
-                    if let Some(candidate) = BLACKLIST_CANDIDATES
-                        .iter()
-                        .find(|c| !this.config.blacklist_apps.iter().any(|a| a == **c))
-                    {
-                        this.config.blacklist_apps.push((*candidate).to_string());
-                        this.apply_settings(cx);
-                    }
-                }))
-                .into_any_element(),
-        );
+        let input_row = h_flex()
+            .mt_2()
+            .w_full()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(28.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.input)
+                    .child(
+                        Input::new(&self.blacklist_input)
+                            .id("blacklist-input")
+                            .appearance(false)
+                            .bordered(false)
+                            .h(px(24.0))
+                            .w_full(),
+                    ),
+            )
+            .child(
+                div()
+                    .id("add-blacklist")
+                    .h(px(28.0))
+                    .px_4()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.muted)
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .hover(|s| s.border_color(colors.primary).text_color(colors.primary))
+                    .child("+ 添加应用")
+                    .on_click(
+                        cx.listener(|this, _e, window, cx| this.submit_blacklist_input(window, cx)),
+                    ),
+            );
+        out.push(input_row.into_any_element());
         out
+    }
+
+    /// 将黑名单输入框中的文本加入应用黑名单（忽略空白与大小写不敏感重复项）。
+    pub(crate) fn submit_blacklist_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.blacklist_input.read(cx).value().to_string();
+        let name = raw.trim();
+        if name.is_empty() {
+            return;
+        }
+        let lower = name.to_lowercase();
+        let exists = self
+            .config
+            .blacklist_apps
+            .iter()
+            .any(|a| a.to_lowercase() == lower);
+        if !exists {
+            self.config.blacklist_apps.push(name.to_string());
+        }
+        let input = self.blacklist_input.clone();
+        input.update(cx, |state, cx| state.set_value("", window, cx));
+        if !exists {
+            self.apply_settings(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     // ───────────────────────── 快捷键 ─────────────────────────
@@ -927,6 +967,8 @@ impl ClipMate {
             let path = dir.join("clipmate-import.json");
             match self.store.import_from_json(&path) {
                 Ok(n) => {
+                    let _ = self.store.purge_older_than_ids(self.config.retention_days);
+                    let _ = self.store.trim_to_ids(self.config.max_entries);
                     self.refresh_storage_info();
                     self.reload_index(cx);
                     log_line(&format!("已导入 {n} 条记录"));

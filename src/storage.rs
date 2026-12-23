@@ -428,7 +428,7 @@ impl Store {
         Ok(())
     }
 
-    /// 删除单条，并清理其图片 Blob。
+    /// 删除单条，并在无其它条目引用时清理其图片 Blob。
     pub fn delete(&mut self, id: &str) -> Result<()> {
         let blob: Option<String> = self
             .conn
@@ -441,7 +441,9 @@ impl Store {
         self.conn
             .execute("DELETE FROM entries WHERE id = ?1", params![id])?;
         self.cache.remove(id);
-        if let Some(name) = blob {
+        if let Some(name) = blob
+            && !self.is_blob_referenced(&name)?
+        {
             let _ = std::fs::remove_file(self.blobs.join(name));
         }
         Ok(())
@@ -449,9 +451,9 @@ impl Store {
 
     /// 清空历史。`keep_pinned = true` 时保留固定项。
     pub fn clear(&mut self, keep_pinned: bool) -> Result<usize> {
-        // 收集要删除的图片 Blob。
+        // 收集被删除条目引用到的图片 Blob。
         let mut stmt = self.conn.prepare(
-            "SELECT content FROM entries WHERE content_type = 'Image' AND (?1 = 0 OR pinned = 0)",
+            "SELECT DISTINCT content FROM entries WHERE content_type = 'Image' AND (?1 = 0 OR pinned = 0)",
         )?;
         let blobs = stmt
             .query_map(params![keep_pinned as i64], |row| row.get::<_, String>(0))?
@@ -466,7 +468,9 @@ impl Store {
         };
 
         for name in blobs {
-            let _ = std::fs::remove_file(self.blobs.join(name));
+            if !keep_pinned || !self.is_blob_referenced(&name)? {
+                let _ = std::fs::remove_file(self.blobs.join(name));
+            }
         }
 
         if keep_pinned {
@@ -475,6 +479,16 @@ impl Store {
             self.cache.clear();
         }
         Ok(removed)
+    }
+
+    /// 判断某个图片 Blob 文件名是否仍被数据库中的图片条目引用。
+    fn is_blob_referenced(&self, name: &str) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM entries WHERE content_type = 'Image' AND content = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        Ok(n > 0)
     }
 
     /// 总条目数。
@@ -570,6 +584,12 @@ impl Store {
             serde_json::from_str(&text).context("解析导入 JSON 失败")?;
         let mut imported = 0;
         for entry in &entries {
+            // 跨设备导入图片记录时，若本地不存在对应的 Blob 文件则跳过，避免产生坏记录。
+            if entry.content_type == ContentType::Image
+                && !self.blobs.join(&entry.content).is_file()
+            {
+                continue;
+            }
             let existing: Option<(String, i64, bool, Option<String>)> = self
                 .conn
                 .query_row(
@@ -823,5 +843,71 @@ mod tests {
         assert!(cache.peek("a").is_some());
         assert!(cache.peek("b").is_none(), "b 应被淘汰");
         assert!(cache.peek("c").is_some());
+    }
+
+    #[test]
+    fn shared_image_blob_survives_until_last_reference_removed() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = dir.path().join("clipmate.db");
+        let mut store = Store::open(&db).expect("store");
+        let name = store.write_blob("imgsha", b"fakepng").expect("write_blob");
+        let blob_file = store.blobs_dir().join(&name);
+        assert!(blob_file.exists());
+
+        let first = ClipboardEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            content: name.clone(),
+            content_type: ContentType::Image,
+            timestamp: 1,
+            pinned: true,
+            source_app: None,
+            ocr_text: None,
+            hash: "imgsha:1".into(),
+        };
+        let second = ClipboardEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            content: name,
+            content_type: ContentType::Image,
+            timestamp: 2,
+            pinned: false,
+            source_app: None,
+            ocr_text: None,
+            hash: "imgsha:2".into(),
+        };
+        store.insert(&first).expect("insert 1");
+        store.insert(&second).expect("insert 2");
+
+        // 删除或清空非固定项后，被固定项引用的共享 Blob 必须保留。
+        store.clear(true).expect("clear non-pinned");
+        assert!(blob_file.exists(), "仍有固定条目引用时不应删除共享 Blob");
+
+        // 删除最后一条引用后，Blob 文件才被清理。
+        store.delete(&first.id).expect("delete last");
+        assert!(!blob_file.exists(), "无引用后应清理图片 Blob");
+    }
+
+    #[test]
+    fn import_skips_image_entries_without_local_blob() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut store = Store::open(&dir.path().join("clipmate.db")).expect("store");
+        let orphan_img = ClipboardEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            content: "missing.png".into(),
+            content_type: ContentType::Image,
+            timestamp: 10,
+            pinned: false,
+            source_app: None,
+            ocr_text: None,
+            hash: "missing-hash".into(),
+        };
+        let json_path = dir.path().join("import.json");
+        std::fs::write(
+            &json_path,
+            serde_json::to_string(&vec![orphan_img]).unwrap(),
+        )
+        .unwrap();
+        let n = store.import_from_json(&json_path).expect("import");
+        assert_eq!(n, 0, "缺失本地 Blob 的图片记录应跳过");
+        assert_eq!(store.count().expect("count"), 0);
     }
 }

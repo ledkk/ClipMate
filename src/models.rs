@@ -215,6 +215,8 @@ impl ClipboardEntry {
 pub struct ClipboardEntryMeta {
     pub id: String,
     pub preview: String,
+    /// 供内存索引使用的可搜索正文快照（容量大于单行展示预览，避免长文本后半段无法搜索）。
+    pub search_text: String,
     pub content_type: ContentType,
     pub class: ContentClass,
     pub timestamp: i64,
@@ -228,22 +230,33 @@ pub struct ClipboardEntryMeta {
 }
 
 impl ClipboardEntryMeta {
+    /// 内存索引单条保留的最大字符数。
+    pub const SEARCH_TEXT_CHARS: usize = 4_096;
+
     /// 从完整条目构造元数据。`blob_path` 由存储层解析后注入。
     pub fn from_entry(entry: &ClipboardEntry, blob_path: Option<std::path::PathBuf>) -> Self {
         // 图片条目的 `content` 是 blob 文件名，不能直接当预览文本；
         // 有 OCR 结果就用它，否则用占位。
-        let preview = match entry.content_type {
-            ContentType::Image => entry
-                .ocr_text
-                .as_deref()
-                .filter(|t| !t.trim().is_empty())
-                .map(|t| make_preview(t, 200))
-                .unwrap_or_else(|| "图片".to_string()),
-            _ => make_preview(&entry.content, 400),
+        let (preview, search_text) = match entry.content_type {
+            ContentType::Image => {
+                let ocr = entry.ocr_text.as_deref().filter(|t| !t.trim().is_empty());
+                let p = ocr
+                    .map(|t| make_preview(t, 200))
+                    .unwrap_or_else(|| "图片".to_string());
+                let s = ocr
+                    .map(|t| make_preview(t, Self::SEARCH_TEXT_CHARS))
+                    .unwrap_or_default();
+                (p, s)
+            }
+            _ => (
+                make_preview(&entry.content, 400),
+                make_preview(&entry.content, Self::SEARCH_TEXT_CHARS),
+            ),
         };
         Self {
             id: entry.id.clone(),
             preview,
+            search_text,
             content_type: entry.content_type,
             class: ContentClass::detect(entry.content_type, &entry.content),
             timestamp: entry.timestamp,

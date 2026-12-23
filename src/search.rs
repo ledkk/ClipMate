@@ -13,8 +13,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::models::{ClipboardEntryMeta, ContentClass};
 
-/// 可搜索文本的最大字符数（超过部分不参与索引，控制内存）。
-const MAX_INDEX_CHARS: usize = 512;
+/// 可搜索文本的最大字符数（超过部分回退到 SQLite 全文 LIKE 搜索，控制常驻内存）。
+const MAX_INDEX_CHARS: usize = ClipboardEntryMeta::SEARCH_TEXT_CHARS;
 
 /// 倒排索引。
 pub struct SearchIndex {
@@ -260,17 +260,21 @@ impl SearchIndex {
 
 /// 生成用于索引的小写文本。
 fn searchable_text(meta: &ClipboardEntryMeta) -> String {
-    let mut s = String::with_capacity(meta.preview.len().min(MAX_INDEX_CHARS * 2));
+    let source = if meta.search_text.is_empty() {
+        meta.preview.as_str()
+    } else {
+        meta.search_text.as_str()
+    };
+    let mut s = String::with_capacity(source.len().min(MAX_INDEX_CHARS * 2) + 32);
     if let Some(app) = &meta.source_app {
-        s.push_str(&app.to_ascii_lowercase());
+        s.push_str(&app.to_lowercase());
         s.push(' ');
     }
-    let truncated: String = meta
-        .preview
+    let truncated: String = source
         .chars()
         .take(MAX_INDEX_CHARS)
         .collect::<String>()
-        .to_ascii_lowercase();
+        .to_lowercase();
     s.push_str(&truncated);
     s
 }
@@ -282,20 +286,20 @@ fn tokenize(text: &str) -> Vec<String> {
         if raw.is_empty() {
             continue;
         }
-        out.push(raw.to_string());
+        out.push(raw.to_lowercase());
         // camelCase: fooBar -> foo, bar（CJK 不受影响）。
         let mut current = String::new();
         let mut prev_lower = false;
         for ch in raw.chars() {
             if ch.is_uppercase() && prev_lower && !current.is_empty() {
-                out.push(current.to_ascii_lowercase());
+                out.push(current.to_lowercase());
                 current.clear();
             }
             prev_lower = ch.is_lowercase() || ch.is_numeric();
             current.push(ch);
         }
         if current.len() != raw.len() && !current.is_empty() {
-            out.push(current.to_ascii_lowercase());
+            out.push(current.to_lowercase());
         }
     }
     out
@@ -303,7 +307,7 @@ fn tokenize(text: &str) -> Vec<String> {
 
 /// 查询分词：在 [`tokenize`] 基础上过滤空词。
 fn tokenize_query(query: &str) -> Vec<String> {
-    tokenize(&query.to_ascii_lowercase())
+    tokenize(query)
         .into_iter()
         .filter(|t| !t.is_empty())
         .collect()
@@ -474,5 +478,17 @@ mod tests {
         };
         let m = ClipboardEntryMeta::from_entry(&e, None);
         assert_eq!(m.class, ContentClass::Image);
+    }
+
+    #[test]
+    fn unicode_case_insensitive_and_long_text_search() {
+        let mut idx = SearchIndex::new();
+        let long_doc = format!("{} Café Δέλτα tailKeywordHere", "padding ".repeat(120));
+        idx.rebuild(vec![meta(&long_doc, 1, false)]);
+        // Unicode 非 ASCII 大小写不敏感匹配。
+        assert_eq!(idx.search("CAFÉ", None, 10), vec![0]);
+        assert_eq!(idx.search("δέλτα", None, 10), vec![0]);
+        // 超过 400 字符展示预览长度的关键字也能在内存索引命中。
+        assert_eq!(idx.search("tailkeywordhere", None, 10), vec![0]);
     }
 }

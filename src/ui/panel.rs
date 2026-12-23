@@ -88,8 +88,10 @@ pub struct ClipMate {
     pub(crate) store: Store,
     pub(crate) config: Config,
 
-    search: Entity<InputState>,
+    pub(crate) search: Entity<InputState>,
     _search_sub: Subscription,
+    pub(crate) blacklist_input: Entity<InputState>,
+    _blacklist_sub: Subscription,
 
     /// 内存倒排索引（含全部已载入元数据）。
     index: SearchIndex,
@@ -190,6 +192,29 @@ impl ClipMate {
             },
         );
 
+        let blacklist_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入应用名称（如 Chrome、企业微信），按回车添加")
+                .submit_on_enter(true)
+        });
+        let _blacklist_sub = cx.subscribe_in(
+            &blacklist_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_blacklist_input(window, cx);
+                }
+            },
+        );
+
+        // 启动时按保留策略与条数上限做一次清理。
+        if let Err(err) = store.purge_older_than_ids(config.retention_days) {
+            log_line(&format!("启动时清理过期记录失败: {err:#}"));
+        }
+        if let Err(err) = store.trim_to_ids(config.max_entries) {
+            log_line(&format!("启动时裁剪历史失败: {err:#}"));
+        }
+
         // 启动后台剪贴板捕获线程。
         let (tx, capture_rx) = std::sync::mpsc::channel();
         let capture = CaptureHandle::spawn(CaptureConfig::from_app_config(&config), tx).ok();
@@ -210,6 +235,8 @@ impl ClipMate {
             config,
             search,
             _search_sub,
+            blacklist_input,
+            _blacklist_sub,
             index,
             rows: Vec::new(),
             row_h_px: Vec::new(),
@@ -611,10 +638,30 @@ impl ClipMate {
         cx: &App,
     ) {
         let query = self.search.read(cx).value().to_string();
-        let result: Vec<usize> = if query.trim().is_empty() {
+        let trimmed_query = query.trim();
+        let result: Vec<usize> = if trimmed_query.is_empty() {
             (0..self.index.len()).collect()
         } else {
-            self.index.search(&query, None, 2000)
+            let mut hits = self.index.search(trimmed_query, None, 2000);
+            // 内存索引未命中（例如关键字出现在超长文本后半段，或老记录未装入索引）时，
+            // 回退到 SQLite 全文 LIKE 搜索，并将补命中的条目装入内存索引。
+            if hits.is_empty()
+                && let Ok(db_hits) = self.store.search(trimmed_query, 200)
+                && !db_hits.is_empty()
+            {
+                let ids: Vec<String> = db_hits.iter().map(|m| m.id.clone()).collect();
+                for meta in db_hits {
+                    if !self.index.metas().iter().any(|m| m.id == meta.id) {
+                        self.index.insert(meta);
+                    }
+                }
+                for id in ids {
+                    if let Some(pos) = self.index.metas().iter().position(|m| m.id == id) {
+                        hits.push(pos);
+                    }
+                }
+            }
+            hits
         };
 
         let now = self.now_ms;
@@ -898,11 +945,15 @@ impl ClipMate {
         }
 
         // 隐藏面板后把焦点交还此前的前台应用：
-        // - macOS 的 `NSApp hide:` 会自动完成；
-        // - Windows 需显式 `SetForegroundWindow`，否则 Ctrl+V 会投递到本进程。
+        // - macOS 在主线程先显式激活此前的前台应用（Accessory 模式下比仅靠 `NSApp hide:` 更稳），再隐藏自身；
+        // - Windows 需在隐藏后通过 `SetForegroundWindow` 切回目标窗口，否则 Ctrl+V 会投递到本进程。
         // 随后在后台线程合成粘贴键（事件投递是线程安全的）。
         self.visible = false;
         let prev_app = self.prev_app.take();
+        #[cfg(target_os = "macos")]
+        if let Some(app) = &prev_app {
+            let _ = paste::restore_frontmost(app);
+        }
         cx.hide();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(180));
@@ -994,20 +1045,35 @@ impl ClipMate {
         }
     }
 
-    /// 供键盘拦截器判断：搜索框当前是否该按“输入框”语义处理按键。
+    /// 供键盘拦截器判断：当前聚焦的输入框（搜索框或设置页输入框）是否该按“输入框”语义处理按键。
     pub(crate) fn search_key_state(&self, window: &Window, cx: &App) -> SearchKeyState {
-        let editing = self.mode == ViewMode::Main
+        if self.mode == ViewMode::Main
             && !self.about_open
-            && self.search.read(cx).focus_handle(cx).is_focused(window);
-        SearchKeyState {
-            editing,
-            has_text: !self.search.read(cx).value().is_empty(),
+            && self.search.read(cx).focus_handle(cx).is_focused(window)
+        {
+            return SearchKeyState {
+                editing: true,
+                has_text: !self.search.read(cx).value().is_empty(),
+            };
         }
+        if self.mode == ViewMode::Settings
+            && self
+                .blacklist_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return SearchKeyState {
+                editing: true,
+                has_text: !self.blacklist_input.read(cx).value().is_empty(),
+            };
+        }
+        SearchKeyState::default()
     }
 
-    /// 清空搜索输入并回到中性列表状态；返回清空前搜索框是否有内容。
+    /// 清空当前聚焦输入框的内容；返回清空前输入框是否有内容。
     ///
-    /// `Esc` 在搜索框有内容时用它“先清空、再关面板”，避免直接丢掉面板。
+    /// `Esc` 在输入框有内容时用它“先清空、再退出”，避免直接丢掉面板或设置页。
     /// 调用方直接传入 `Window`：按键拦截器把事件送到这里时，窗口正处在
     /// 按键分发过程中，不能再走一次窗口更新。
     pub(crate) fn clear_search_text(
@@ -1015,6 +1081,21 @@ impl ClipMate {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.mode == ViewMode::Settings
+            && self
+                .blacklist_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            if self.blacklist_input.read(cx).value().is_empty() {
+                return false;
+            }
+            let input = self.blacklist_input.clone();
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+            cx.notify();
+            return true;
+        }
         if self.search.read(cx).value().is_empty() {
             return false;
         }

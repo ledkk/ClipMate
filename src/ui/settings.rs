@@ -141,10 +141,11 @@ impl ClipMate {
             .py_4()
             .child(v_flex().w_full().gap_1().children(content));
 
-        v_flex()
-            .size_full()
-            .child(header)
-            .child(h_flex().flex_1().min_h_0().child(nav).child(content_pane))
+        let mut page = v_flex().size_full().child(header);
+        if let Some(banner) = self.render_update_banner(false, cx) {
+            page = page.child(banner);
+        }
+        page.child(h_flex().flex_1().min_h_0().child(nav).child(content_pane))
             .into_any_element()
     }
 
@@ -209,6 +210,15 @@ impl ClipMate {
                 cx,
             ),
         );
+
+        out.push(self.title("版本与更新", true, cx));
+        let version_desc = format!("当前版本 v{}", env!("CARGO_PKG_VERSION"));
+        out.push(self.row_dynamic(
+            "检查更新",
+            Some(version_desc),
+            self.button(cx, "检查更新", false, |this, cx| this.check_updates(cx)),
+            cx,
+        ));
         out
     }
 
@@ -684,6 +694,17 @@ impl ClipMate {
         control: AnyElement,
         cx: &App,
     ) -> AnyElement {
+        self.row_dynamic(name, desc.map(str::to_string), control, cx)
+    }
+
+    /// 一行设置（支持动态描述文案）。
+    fn row_dynamic(
+        &self,
+        name: &'static str,
+        desc: Option<String>,
+        control: AnyElement,
+        cx: &App,
+    ) -> AnyElement {
         let colors = cx.theme().colors;
         let mut label = v_flex()
             .flex_1()
@@ -695,7 +716,7 @@ impl ClipMate {
                 div()
                     .text_xs()
                     .text_color(colors.muted_foreground)
-                    .child(desc),
+                    .child(SharedString::from(desc)),
             );
         }
         h_flex()

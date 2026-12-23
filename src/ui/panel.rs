@@ -83,6 +83,23 @@ pub(crate) struct StorageInfo {
     pub count: usize,
 }
 
+/// UI 上展示的检查更新进度或结果状态。
+#[derive(Debug, Clone)]
+pub(crate) enum UpdateStatus {
+    /// 阶段提示（检查中 / 正在解压安装等）。
+    Info(String),
+    /// 正在下载安装包。
+    Progress {
+        tag: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    /// 当前已是最新版本。
+    UpToDate(String),
+    /// 检查 / 下载 / 安装出错。
+    Failed(String),
+}
+
 /// 应用主视图。
 pub struct ClipMate {
     pub(crate) store: Store,
@@ -127,6 +144,8 @@ pub struct ClipMate {
     update_tx: Sender<UpdateEvent>,
     update_rx: Receiver<UpdateEvent>,
     updating: bool,
+    /// 当前 UI 可见的更新状态横幅 / 卡片状态。
+    update_status: Option<UpdateStatus>,
     pub(crate) hotkeys: Option<Hotkeys>,
     tray: Option<Tray>,
     tray_attempted: bool,
@@ -256,6 +275,7 @@ impl ClipMate {
             update_tx,
             update_rx,
             updating: false,
+            update_status: None,
             hotkeys,
             tray: None,
             tray_attempted: false,
@@ -326,18 +346,46 @@ impl ClipMate {
         }
 
         // 2) 检查更新线程的事件。
+        let mut update_dirty = false;
         while let Ok(event) = self.update_rx.try_recv() {
+            update_dirty = true;
             match event {
-                UpdateEvent::Info(msg) => log_line(&format!("[update] {msg}")),
-                UpdateEvent::Failed(msg) => log_line(&format!("[update] 失败: {msg}")),
+                UpdateEvent::Info(msg) => {
+                    log_line(&format!("[update] {msg}"));
+                    self.update_status = Some(UpdateStatus::Info(msg));
+                }
+                UpdateEvent::Progress {
+                    tag,
+                    downloaded,
+                    total,
+                } => {
+                    self.update_status = Some(UpdateStatus::Progress {
+                        tag,
+                        downloaded,
+                        total,
+                    });
+                }
+                UpdateEvent::UpToDate(msg) => {
+                    log_line(&format!("[update] {msg}"));
+                    self.update_status = Some(UpdateStatus::UpToDate(msg));
+                }
+                UpdateEvent::Failed(msg) => {
+                    log_line(&format!("[update] 失败: {msg}"));
+                    self.update_status = Some(UpdateStatus::Failed(msg));
+                }
                 UpdateEvent::Installed => {
                     self.updating = false;
+                    self.update_status =
+                        Some(UpdateStatus::Info("已安装新版本，正在重启…".to_string()));
                     log_line("[update] 已安装新版本，正在重启…");
                     cx.quit();
                     return;
                 }
                 UpdateEvent::Finished => self.updating = false,
             }
+        }
+        if update_dirty {
+            cx.notify();
         }
 
         // 2) 全局热键。
@@ -378,19 +426,25 @@ impl ClipMate {
             TrayCommand::ToggleShow => self.toggle_panel(cx),
             TrayCommand::OpenSettings => self.open_settings(cx),
             TrayCommand::OpenDataDir => open_data_dir(),
-            TrayCommand::CheckUpdates => self.check_updates(),
+            TrayCommand::CheckUpdates => self.check_updates(cx),
             TrayCommand::About => self.open_about(cx),
             TrayCommand::Quit => cx.quit(),
         }
     }
 
-    /// 发起一次「检查更新」（在后台线程查询 GitHub Releases 并安装）。
-    fn check_updates(&mut self) {
+    /// 发起一次「检查更新」（必要时先唤出面板以展示实时进度与错误提示）。
+    pub(crate) fn check_updates(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            self.show_panel(cx);
+        }
         if self.updating {
+            cx.notify();
             return;
         }
         self.updating = true;
+        self.update_status = Some(UpdateStatus::Info("正在检查更新…".to_string()));
         update::spawn(self.update_tx.clone());
+        cx.notify();
     }
 
     /// 打开「关于」浮层（必要时先唤出面板）。
@@ -444,13 +498,187 @@ impl ClipMate {
             .into_any_element()
     }
 
+    /// 渲染更新进度 / 错误提示条（嵌入主面板、设置页或关于卡片）。
+    pub(crate) fn render_update_banner(
+        &self,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let status = self.update_status.as_ref()?.clone();
+        let colors = cx.theme().colors;
+        let releases_url = "https://github.com/ledkk/ClipMate/releases/latest";
+
+        let (accent, text, ratio, is_failed) = match &status {
+            UpdateStatus::Info(msg) => (colors.blue, msg.clone(), None, false),
+            UpdateStatus::Progress {
+                tag,
+                downloaded,
+                total,
+            } => {
+                let (label, pct) = match total {
+                    Some(t) if *t > 0 => {
+                        let r = (*downloaded as f32 / *t as f32).clamp(0.0, 1.0);
+                        (
+                            format!(
+                                "正在下载 {}… {:.0}% ({} / {})",
+                                tag,
+                                r * 100.0,
+                                format_bytes(*downloaded),
+                                format_bytes(*t)
+                            ),
+                            Some(r),
+                        )
+                    }
+                    _ => (
+                        format!("正在下载 {}… ({})", tag, format_bytes(*downloaded)),
+                        None,
+                    ),
+                };
+                (colors.blue, label, pct, false)
+            }
+            UpdateStatus::UpToDate(msg) => (colors.green, msg.clone(), None, false),
+            UpdateStatus::Failed(msg) => (colors.red, format!("更新失败：{msg}"), None, true),
+        };
+
+        let mut actions = h_flex().gap_2().flex_shrink_0().items_center();
+        if is_failed && !self.updating {
+            actions = actions
+                .child(
+                    div()
+                        .id(("update-retry", compact as usize))
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .bg(colors.muted)
+                        .border_1()
+                        .border_color(colors.border)
+                        .text_xs()
+                        .text_color(colors.foreground)
+                        .hover(|s| s.border_color(colors.primary).text_color(colors.primary))
+                        .child("重试")
+                        .on_click(cx.listener(|this, _e, _w, cx| {
+                            this.check_updates(cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id(("update-manual", compact as usize))
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .bg(colors.muted)
+                        .border_1()
+                        .border_color(colors.border)
+                        .text_xs()
+                        .text_color(colors.foreground)
+                        .hover(|s| s.border_color(colors.primary).text_color(colors.primary))
+                        .child("手动下载")
+                        .on_click(cx.listener(move |_this, _e, _w, _cx| {
+                            open_url(releases_url);
+                        })),
+                );
+        }
+        if !self.updating {
+            actions = actions.child(
+                div()
+                    .id(("update-dismiss", compact as usize))
+                    .px_1p5()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .hover(|s| s.text_color(colors.foreground))
+                    .child("✕")
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        this.update_status = None;
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let row = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(accent),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(if is_failed { accent } else { colors.foreground })
+                            .child(SharedString::from(text)),
+                    ),
+            )
+            .child(actions);
+
+        let mut container = v_flex().w_full().gap_1p5();
+        container = container.child(row);
+
+        if let Some(r) = ratio {
+            let bar_total_w: f32 = if compact { 330.0 } else { 420.0 };
+            let filled_w = (bar_total_w * r).max(4.0);
+            let bar = div()
+                .w_full()
+                .h(px(4.0))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(colors.border)
+                .child(
+                    div()
+                        .h_full()
+                        .w(px(filled_w))
+                        .rounded_full()
+                        .bg(colors.primary),
+                );
+            container = container.child(bar);
+        }
+
+        let styled = if compact {
+            container
+                .p_2p5()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(accent.opacity(0.4))
+                .bg(accent.opacity(0.08))
+        } else {
+            container
+                .px_4()
+                .py_2()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(colors.border)
+                .bg(accent.opacity(0.08))
+        };
+
+        Some(styled.into_any_element())
+    }
+
     /// 「关于 ClipMate」浮层：半透明遮罩 + 居中的信息卡片。
     fn render_about(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let version = env!("CARGO_PKG_VERSION");
         let repo = "https://github.com/ledkk/ClipMate";
+        let check_label = if self.updating {
+            "检查中…"
+        } else {
+            "检查更新"
+        };
+        let banner = self.render_update_banner(true, cx);
 
-        let card = v_flex()
+        let mut card = v_flex()
             .id("about-card")
             .w(px(380.0))
             .gap_3()
@@ -492,15 +720,18 @@ impl ClipMate {
                             .text_color(colors.muted_foreground)
                             .child("许可证：MIT"),
                     ),
-            )
+            );
+        if let Some(banner) = banner {
+            card = card.child(banner);
+        }
+        let card = card
             .child(
                 h_flex()
                     .w_full()
                     .gap_2()
                     .justify_end()
-                    .child(self.about_button(cx, "检查更新", false, |this, cx| {
-                        this.close_about(cx);
-                        this.check_updates();
+                    .child(self.about_button(cx, check_label, false, |this, cx| {
+                        this.check_updates(cx);
                     }))
                     .child(self.about_button(cx, "打开仓库", false, |_this, _cx| {
                         open_url(repo);
@@ -1660,12 +1891,13 @@ impl ClipMate {
                     .child(SharedString::from(format!("{} 条记录", self.total_count))),
             );
 
-        v_flex()
-            .size_full()
-            .child(search_bar)
-            .child(list_area)
-            .child(status_bar)
-            .into_any_element()
+        let mut page = v_flex().size_full().child(search_bar);
+        if !self.about_open
+            && let Some(banner) = self.render_update_banner(false, cx)
+        {
+            page = page.child(banner);
+        }
+        page.child(list_area).child(status_bar).into_any_element()
     }
 }
 
@@ -1756,6 +1988,19 @@ fn open_data_dir() {
         let _ = std::process::Command::new("explorer").arg(&dir).spawn();
         #[cfg(all(unix, not(target_os = "macos")))]
         let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
     }
 }
 

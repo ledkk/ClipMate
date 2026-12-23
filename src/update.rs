@@ -45,6 +45,14 @@ pub const PLATFORM_KEY: &str = "";
 pub enum UpdateEvent {
     /// 用户可见的进度信息。
     Info(String),
+    /// 下载进度：(当前版本 tag, 已下载字节, 总字节 Optional)。
+    Progress {
+        tag: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    /// 当前已是最新版本（或无需安装）的完成提示。
+    UpToDate(String),
     /// 已安装新版本，调用方应退出以便重启。
     Installed,
     /// 失败信息。
@@ -130,7 +138,7 @@ fn run(tx: &Sender<UpdateEvent>) -> Result<()> {
     if !is_newer(&release.tag, CURRENT_VERSION) {
         let msg = format!("当前已是最新版本（v{CURRENT_VERSION}）");
         notify("ClipMate", &msg);
-        let _ = tx.send(UpdateEvent::Info(msg));
+        let _ = tx.send(UpdateEvent::UpToDate(msg));
         return Ok(());
     }
 
@@ -143,15 +151,15 @@ fn run(tx: &Sender<UpdateEvent>) -> Result<()> {
         })?
         .clone();
     let _ = tx.send(UpdateEvent::Info(format!(
-        "发现新版本 {}，正在下载 {}…",
+        "发现新版本 {}，准备下载 {}…",
         release.tag, asset.name
     )));
 
     let dir = temp_dir()?;
     let file = dir.join(&asset.name);
-    download(&agent, &asset.url, &file)?;
+    download(&agent, &asset.url, &file, &release.tag, tx)?;
 
-    let _ = tx.send(UpdateEvent::Info("下载完成，正在安装…".to_string()));
+    let _ = tx.send(UpdateEvent::Info("下载完成，正在解压并安装…".to_string()));
     install(&file, &asset.name)?;
 
     notify(
@@ -200,19 +208,31 @@ fn auth_header() -> Option<String> {
 }
 
 /// 请求 GitHub 的 latest release。
+///
+/// 优先请求 GitHub REST API；若未配置 Token 且命中公共 IP 的未认证速率限制（403/429），
+/// 自动回退到公开网页 `releases/latest` 的 302 重定向解析版本号并按命名规则拼装下载链接。
 fn fetch_latest(agent: &ureq::Agent) -> Result<Release> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let auth = auth_header();
     let mut request = agent.get(&url).set("Accept", "application/vnd.github+json");
-    if let Some(auth) = auth_header() {
-        request = request.set("Authorization", &auth);
+    if let Some(ref auth) = auth {
+        request = request.set("Authorization", auth);
     }
-    let response = request.call().map_err(|err| match err {
-        ureq::Error::Status(404, _) => {
-            anyhow!("未找到 release：仓库可能为私有，可设置 CLIPMATE_GITHUB_TOKEN 后重试")
+    let response = match request.call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(403 | 429, _)) if auth.is_none() => {
+            return fetch_latest_via_web_redirect();
         }
-        ureq::Error::Status(code, _) => anyhow!("GitHub 返回状态码 {code}"),
-        other => anyhow!("请求失败: {other}"),
-    })?;
+        Err(ureq::Error::Status(404, _)) => {
+            return Err(anyhow!(
+                "未找到 release（尚未发布版本，或私有仓库未配置 CLIPMATE_GITHUB_TOKEN）"
+            ));
+        }
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(anyhow!("GitHub API 返回状态码 {code}"));
+        }
+        Err(other) => return Err(anyhow!("网络请求失败: {other}")),
+    };
 
     let value: Value = response.into_json().context("解析 release JSON 失败")?;
 
@@ -222,6 +242,7 @@ fn fetch_latest(agent: &ureq::Agent) -> Result<Release> {
         .ok_or_else(|| anyhow!("release 缺少 tag_name 字段"))?
         .to_string();
 
+    let use_api_asset_url = auth.is_some();
     let assets = value
         .get("assets")
         .and_then(Value::as_array)
@@ -229,8 +250,15 @@ fn fetch_latest(agent: &ureq::Agent) -> Result<Release> {
             arr.iter()
                 .filter_map(|a| {
                     let name = a.get("name")?.as_str()?.to_string();
-                    // 用 API 资产地址（私有仓库的 `browser_download_url` 会 404）。
-                    let url = a.get("url")?.as_str()?.to_string();
+                    // 公开仓库优先用 browser_download_url（直连 CDN，不消耗 API 配额）；
+                    // 配置了 Token 时用 API 资产地址以兼容私有仓库。
+                    let url = if use_api_asset_url {
+                        a.get("url").or_else(|| a.get("browser_download_url"))
+                    } else {
+                        a.get("browser_download_url").or_else(|| a.get("url"))
+                    }?
+                    .as_str()?
+                    .to_string();
                     Some(Asset { name, url })
                 })
                 .collect()
@@ -240,21 +268,112 @@ fn fetch_latest(agent: &ureq::Agent) -> Result<Release> {
     Ok(Release { tag, assets })
 }
 
-/// 下载资产到本地文件（流式写入，避免整包驻留内存）。
-fn download(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<()> {
-    let mut request = agent
-        .get(url)
-        // 资产 API 需要该 Accept 才会返回二进制内容（并跟随重定向到 CDN）。
-        .set("Accept", "application/octet-stream");
-    if let Some(auth) = auth_header() {
-        request = request.set("Authorization", &auth);
+/// 公开仓库的免 API 限流兜底：访问 `https://github.com/<owner>/<repo>/releases/latest`
+/// 获取重定向目标 `.../releases/tag/<tag>`，并据此构造标准资产下载地址。
+fn fetch_latest_via_web_redirect() -> Result<Release> {
+    let mut builder = ureq::AgentBuilder::new()
+        .user_agent("ClipMate")
+        .redirects(0)
+        .timeout(std::time::Duration::from_secs(30));
+    if let Some(proxy) = proxy_from_env()
+        && let Ok(proxy) = ureq::Proxy::new(&proxy)
+    {
+        builder = builder.proxy(proxy);
+    }
+    let no_redirect_agent = builder.build();
+    let web_url = format!("https://github.com/{REPO}/releases/latest");
+    let location = match no_redirect_agent.get(&web_url).call() {
+        Ok(resp) => resp.header("Location").map(str::to_string),
+        Err(ureq::Error::Status(301..=308, resp)) => resp.header("Location").map(str::to_string),
+        Err(err) => {
+            return Err(anyhow!(
+                "GitHub API 触发限流，且网页重定向兜底请求失败: {err}"
+            ));
+        }
+    };
+    let loc = location.ok_or_else(|| anyhow!("GitHub API 触发限流，且未能解析最新版本号"))?;
+    let tag = loc
+        .rsplit("/tag/")
+        .next()
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+        .ok_or_else(|| anyhow!("无法从重定向地址解析版本标签: {loc}"))?
+        .to_string();
+    let ver = tag.trim_start_matches('v');
+    let ext = if cfg!(target_os = "linux") {
+        "tar.gz"
+    } else {
+        "zip"
+    };
+    let assets = if PLATFORM_KEY.is_empty() {
+        Vec::new()
+    } else {
+        let name = format!("ClipMate-{ver}-{PLATFORM_KEY}.{ext}");
+        let url = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
+        vec![Asset { name, url }]
+    };
+    Ok(Release { tag, assets })
+}
+
+/// 下载资产到本地文件（流式分块读取并向 UI 汇报实时进度）。
+fn download(
+    agent: &ureq::Agent,
+    url: &str,
+    dest: &Path,
+    tag: &str,
+    tx: &Sender<UpdateEvent>,
+) -> Result<()> {
+    use std::io::{Read, Write};
+
+    let is_api_url = url.starts_with("https://api.github.com/");
+    let mut request = agent.get(url);
+    if is_api_url {
+        // 仅 GitHub API 资产端点需要该 Accept 触发 302 跳转并携带鉴权头。
+        request = request.set("Accept", "application/octet-stream");
+        if let Some(auth) = auth_header() {
+            request = request.set("Authorization", &auth);
+        }
     }
     let response = request.call().map_err(|err| anyhow!("下载失败: {err}"))?;
+    let total = response
+        .header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0);
 
     let mut reader = response.into_reader();
     let mut file =
         std::fs::File::create(dest).with_context(|| format!("创建文件失败: {}", dest.display()))?;
-    std::io::copy(&mut reader, &mut file).context("写入下载内容失败")?;
+
+    let mut downloaded = 0u64;
+    let mut last_emit = std::time::Instant::now();
+    let _ = tx.send(UpdateEvent::Progress {
+        tag: tag.to_string(),
+        downloaded: 0,
+        total,
+    });
+
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = reader.read(&mut buf).context("读取下载流失败")?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n]).context("写入下载内容失败")?;
+        downloaded += n as u64;
+        if last_emit.elapsed() >= std::time::Duration::from_millis(80) {
+            let _ = tx.send(UpdateEvent::Progress {
+                tag: tag.to_string(),
+                downloaded,
+                total,
+            });
+            last_emit = std::time::Instant::now();
+        }
+    }
+    file.flush().context("刷盘下载文件失败")?;
+    let _ = tx.send(UpdateEvent::Progress {
+        tag: tag.to_string(),
+        downloaded,
+        total,
+    });
     Ok(())
 }
 
@@ -688,7 +807,8 @@ mod tests {
             .clone();
         let dir = temp_dir().unwrap();
         let file = dir.join(&asset.name);
-        download(&agent, &asset.url, &file).expect("下载失败");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        download(&agent, &asset.url, &file, &release.tag, &tx).expect("下载失败");
         assert!(std::fs::metadata(&file).unwrap().len() > 1024);
     }
 }

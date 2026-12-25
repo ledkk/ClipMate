@@ -153,6 +153,10 @@ pub struct ClipMate {
 
     window_handle: Option<AnyWindowHandle>,
     prev_app: Option<FrontmostApp>,
+    /// 当前是否具备合成粘贴按键的系统权限（macOS 辅助功能）。
+    pub(crate) paste_trusted: bool,
+    /// 用户是否在本轮会话中手动关闭了辅助功能权限提示条。
+    paste_banner_dismissed: bool,
     visible: bool,
     total_count: usize,
 
@@ -282,6 +286,8 @@ impl ClipMate {
             started_at: Instant::now(),
             window_handle: None,
             prev_app: None,
+            paste_trusted: paste::has_paste_permission(),
+            paste_banner_dismissed: false,
             visible: false,
             total_count,
             mode: ViewMode::Main,
@@ -326,9 +332,27 @@ impl ClipMate {
             }
         }
 
-        // 0) 在主线程刷新前台应用名，供捕获线程做敏感过滤与来源标注。
+        // 0) 在主线程刷新前台应用名，供捕获线程做敏感过滤与来源标注；
+        //    同时持续记住最近一个“非 ClipMate 自身”的外部前台应用，确保无论通过热键、
+        //    托盘菜单还是失焦重唤面板，粘贴目标都始终指向真正的外部窗口。
+        let current_front = paste::remember_frontmost();
         if let Some(capture) = &self.capture {
-            capture.set_frontmost(paste::frontmost_name());
+            capture.set_frontmost(current_front.as_ref().map(|a| a.name().to_string()));
+        }
+        if let Some(app) = current_front
+            && !app.is_self()
+        {
+            self.prev_app = Some(app);
+        }
+
+        // 实时同步辅助功能权限状态（用户在系统设置授权后无需重启即自动消隐提示条）。
+        let trusted = paste::has_paste_permission();
+        if trusted != self.paste_trusted {
+            self.paste_trusted = trusted;
+            if trusted {
+                self.paste_banner_dismissed = false;
+            }
+            cx.notify();
         }
 
         let mut changed = false;
@@ -496,6 +520,91 @@ impl ClipMate {
             .child(label)
             .on_click(cx.listener(move |this, _e, _w, cx| cb(this, cx)))
             .into_any_element()
+    }
+
+    /// macOS 辅助功能权限未开启（或版本更新后 ad-hoc 签名失效）时的顶部提示条。
+    fn render_permission_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.paste_trusted || self.paste_banner_dismissed {
+            return None;
+        }
+        let colors = cx.theme().colors;
+        let accent = colors.yellow;
+
+        let actions = h_flex()
+            .gap_2()
+            .flex_shrink_0()
+            .items_center()
+            .child(
+                div()
+                    .id("perm-grant")
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(4.0))
+                    .bg(colors.muted)
+                    .border_1()
+                    .border_color(colors.border)
+                    .text_xs()
+                    .text_color(colors.foreground)
+                    .hover(|s| s.border_color(colors.primary).text_color(colors.primary))
+                    .child("去开启权限")
+                    .on_click(cx.listener(|_this, _e, _w, _cx| {
+                        paste::request_paste_permission();
+                    })),
+            )
+            .child(
+                div()
+                    .id("perm-dismiss")
+                    .px_1p5()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .hover(|s| s.text_color(colors.foreground))
+                    .child("✕")
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        this.paste_banner_dismissed = true;
+                        cx.notify();
+                    })),
+            );
+
+        Some(
+            h_flex()
+                .w_full()
+                .px_4()
+                .py_2()
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .border_b_1()
+                .border_color(colors.border)
+                .bg(accent.opacity(0.10))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(accent),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(colors.foreground)
+                                .child(
+                                    "未获得「辅助功能」权限，选中后仅复制到剪贴板。若刚更新过版本，请在辅助功能列表中用「−」删除并重新添加 ClipMate。",
+                                ),
+                        ),
+                )
+                .child(actions)
+                .into_any_element(),
+        )
     }
 
     /// 渲染更新进度 / 错误提示条（嵌入主面板、设置页或关于卡片）。
@@ -1175,34 +1284,37 @@ impl ClipMate {
             }
         }
 
-        // 隐藏面板后把焦点交还此前的前台应用：
-        // - macOS 在主线程先显式激活此前的前台应用（Accessory 模式下比仅靠 `NSApp hide:` 更稳），再隐藏自身；
-        // - Windows 需在隐藏后通过 `SetForegroundWindow` 切回目标窗口，否则 Ctrl+V 会投递到本进程。
-        // 随后在后台线程合成粘贴键（事件投递是线程安全的）。
+        // 隐藏面板后把焦点交还此前的前台外部应用并合成粘贴键：
+        // 1) 先调用 `cx.hide()` 让 ClipMate 主动退回后台；
+        // 2) 在后台线程短暂等待隐藏生效与用户松开回车/快捷键后，显式激活 `prev_app`
+        //    （macOS 使用 `ActivateIgnoringOtherApps` 并轮询 `isActive`，Windows 轮询 `SetForegroundWindow`）；
+        // 3) 焦点就绪后发送合成的 Cmd+V / Ctrl+V。
         self.visible = false;
-        let prev_app = self.prev_app.take();
-        #[cfg(target_os = "macos")]
-        if let Some(app) = &prev_app {
-            let _ = paste::restore_frontmost(app);
+        let prev_app = self.prev_app.clone();
+        self.paste_trusted = paste::has_paste_permission();
+        if !self.paste_trusted {
+            // 未获辅助功能授权时已写入系统剪贴板，下次打开面板时重新醒目提示用户授权。
+            self.paste_banner_dismissed = false;
+            cx.hide();
+            log_line("已复制到剪贴板，但缺少辅助功能权限，无法自动粘贴到目标窗口");
+            return;
         }
         cx.hide();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(180));
-            #[cfg(target_os = "windows")]
+            std::thread::sleep(Duration::from_millis(80));
             if let Some(app) = &prev_app {
-                // 等待目标窗口确实回到前台后再投递 Ctrl+V；
-                // activate 内部会轮询并在必要时用 AttachThreadInput 强制切换。
                 if paste::restore_frontmost(app) {
-                    std::thread::sleep(Duration::from_millis(80));
+                    std::thread::sleep(Duration::from_millis(60));
                 } else {
                     log_line(&format!(
-                        "未能把焦点还给「{}」，Ctrl+V 可能投递到其它窗口",
+                        "未能把焦点还给「{}」，粘贴按键可能投递到其它窗口",
                         app.name()
                     ));
+                    std::thread::sleep(Duration::from_millis(80));
                 }
+            } else {
+                std::thread::sleep(Duration::from_millis(100));
             }
-            #[cfg(not(target_os = "windows"))]
-            let _ = prev_app;
             if let Err(err) = paste::simulate_paste() {
                 log_line(&format!("模拟粘贴按键失败: {err:#}"));
             }
@@ -1235,8 +1347,11 @@ impl ClipMate {
 
     pub fn show_panel(&mut self, cx: &mut Context<Self>) {
         self.visible = true;
-        // 在成为前台应用之前记住目标窗口，供粘贴时恢复焦点。
-        self.prev_app = paste::remember_frontmost();
+        // 在成为前台应用之前记住外部目标窗口（若当前前台已是 ClipMate 自身，则保留上次记录的外部窗口）。
+        if let Some(ext) = paste::remember_external_frontmost() {
+            self.prev_app = Some(ext);
+        }
+        self.paste_trusted = paste::has_paste_permission();
         self.now_ms = now_ms();
         self.mode = ViewMode::Main;
         // 重新打开时回到中性状态：不保留上次的选中/悬停/展开。
@@ -1349,10 +1464,10 @@ impl ClipMate {
 
     /// 打开设置页。
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
-        if !self.visible {
-            // 从托盘/后台直接进设置时同样记住此前前台应用，返回主面板粘贴时可还原焦点。
-            self.prev_app = paste::remember_frontmost();
+        if let Some(ext) = paste::remember_external_frontmost() {
+            self.prev_app = Some(ext);
         }
+        self.paste_trusted = paste::has_paste_permission();
         self.visible = true;
         self.about_open = false;
         self.refresh_storage_info();
@@ -1892,10 +2007,13 @@ impl ClipMate {
             );
 
         let mut page = v_flex().size_full().child(search_bar);
-        if !self.about_open
-            && let Some(banner) = self.render_update_banner(false, cx)
-        {
-            page = page.child(banner);
+        if !self.about_open {
+            if let Some(banner) = self.render_update_banner(false, cx) {
+                page = page.child(banner);
+            }
+            if let Some(perm_banner) = self.render_permission_banner(cx) {
+                page = page.child(perm_banner);
+            }
         }
         page.child(list_area).child(status_bar).into_any_element()
     }

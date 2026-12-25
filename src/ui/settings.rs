@@ -313,6 +313,26 @@ impl ClipMate {
         let mut out = Vec::new();
 
         out.push(self.title("过滤", false, cx));
+        #[cfg(target_os = "macos")]
+        {
+            let trusted = self.paste_trusted;
+            let (status_desc, btn_label) = if trusted {
+                ("已授权：选中记录后可自动合成 ⌘V 粘贴到目标窗口", "打开设置")
+            } else {
+                (
+                    "未授权（或更新后签名变更失效）：请在系统设置中删除并重新添加 ClipMate",
+                    "去开启权限",
+                )
+            };
+            out.push(self.row(
+                "辅助功能权限（自动粘贴）",
+                Some(status_desc),
+                self.button(cx, btn_label, !trusted, |_this, _cx| {
+                    crate::paste::request_paste_permission();
+                }),
+                cx,
+            ));
+        }
         out.push(self.row(
             "密码管理器过滤",
             Some("自动跳过 1Password / Bitwarden 等来源"),

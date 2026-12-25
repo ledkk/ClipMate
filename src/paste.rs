@@ -49,6 +49,43 @@ pub fn remember_frontmost() -> Option<FrontmostApp> {
     }
 }
 
+/// 捕获当前前台的**外部应用**（若当前前台就是 ClipMate 自身则返回 `None`）。
+///
+/// 用于防止从托盘菜单唤出或重复唤出面板时，把 ClipMate 自己覆盖进 `prev_app`。
+pub fn remember_external_frontmost() -> Option<FrontmostApp> {
+    remember_frontmost().filter(|app| !app.is_self())
+}
+
+/// 当前进程是否具备合成粘贴按键的系统权限。
+///
+/// - macOS：检查辅助功能（Accessibility，`AXIsProcessTrusted`）。
+///   注意：ad-hoc 签名在更新二进制后即使系统设置里开关仍为开启，此函数也会准确返回 `false`。
+/// - 其它平台：返回 `true`。
+pub fn has_paste_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_accessibility_trusted(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// 请求或打开合成粘贴所需的系统权限设置页。
+///
+/// macOS 下会先触发系统辅助功能授权弹窗（`kAXTrustedCheckOptionPrompt`），
+/// 同时打开「系统设置 → 隐私与安全性 → 辅助功能」，方便用户在更新版本后刷新开关。
+pub fn request_paste_permission() {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = macos::is_accessibility_trusted(true);
+        let _ = std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+            .spawn();
+    }
+}
+
 /// 把焦点还给此前的前台应用。返回是否成功。
 pub fn restore_frontmost(app: &FrontmostApp) -> bool {
     #[cfg(target_os = "macos")]
@@ -74,6 +111,8 @@ pub struct FrontmostApp {
     /// Windows 前台窗口句柄（以 `isize` 保存以保证 `Send`）。
     #[cfg(target_os = "windows")]
     hwnd: isize,
+    #[cfg(target_os = "windows")]
+    pid: u32,
     #[allow(dead_code)]
     name: String,
 }
@@ -82,31 +121,105 @@ impl FrontmostApp {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    /// 该句柄是否指向当前 ClipMate 进程自身。
+    pub fn is_self(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.pid == std::process::id() as i32
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.pid == std::process::id()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            false
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use std::ffi::c_void;
+    use std::time::Duration;
+
     use anyhow::{Result, anyhow};
     use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
     use super::{FrontmostApp, KEY_V};
 
-    /// 合成一次 Cmd+V：按下 → 30ms → 抬起。
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+        static kAXTrustedCheckOptionPrompt: *const c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    /// 检查辅助功能权限；`prompt = true` 时向系统请求弹出授权引导框。
+    pub fn is_accessibility_trusted(prompt: bool) -> bool {
+        unsafe {
+            if !prompt {
+                return AXIsProcessTrusted();
+            }
+            let keys = [kAXTrustedCheckOptionPrompt];
+            let values = [kCFBooleanTrue];
+            let dict = CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                &raw const kCFTypeDictionaryKeyCallBacks as *const c_void,
+                &raw const kCFTypeDictionaryValueCallBacks as *const c_void,
+            );
+            if dict.is_null() {
+                return AXIsProcessTrusted();
+            }
+            let trusted = AXIsProcessTrustedWithOptions(dict);
+            CFRelease(dict);
+            trusted
+        }
+    }
+
+    /// 合成一次 Cmd+V：使用独立的 Private 事件源状态，避免用户尚未松开的物理按键（如 Enter / ⇧）干扰。
     pub fn send_cmd_v() -> Result<()> {
-        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        if !is_accessibility_trusted(false) {
+            return Err(anyhow!(
+                "缺少 macOS「辅助功能」权限（若刚更新过版本，请在系统设置→辅助功能中删除并重新添加 ClipMate）"
+            ));
+        }
+
+        let source = CGEventSource::new(CGEventSourceStateID::Private)
+            .or_else(|_| CGEventSource::new(CGEventSourceStateID::CombinedSessionState))
             .map_err(|_| anyhow!("创建 CGEventSource 失败"))?;
 
         let down = CGEvent::new_keyboard_event(source.clone(), KEY_V, true)
             .map_err(|_| anyhow!("创建 keydown 事件失败"))?;
         down.set_flags(CGEventFlags::CGEventFlagCommand);
-        down.post(CGEventTapLocation::HID);
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        down.post(CGEventTapLocation::AnnotatedSession);
+        std::thread::sleep(Duration::from_millis(25));
 
         let up = CGEvent::new_keyboard_event(source, KEY_V, false)
             .map_err(|_| anyhow!("创建 keyup 事件失败"))?;
         up.set_flags(CGEventFlags::CGEventFlagCommand);
-        up.post(CGEventTapLocation::HID);
+        up.post(CGEventTapLocation::AnnotatedSession);
         Ok(())
     }
 
@@ -123,14 +236,27 @@ mod macos {
         Some(FrontmostApp { pid, name })
     }
 
-    /// 激活指定 pid 的应用（回到复制前的窗口）。
+    /// 激活指定 pid 的应用并等待其真正成为前台应用（最多约 400ms）。
+    #[allow(deprecated)]
     pub fn activate(app: &FrontmostApp) -> bool {
         use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
         let Some(running) = NSRunningApplication::runningApplicationWithProcessIdentifier(app.pid)
         else {
             return false;
         };
-        running.activateWithOptions(NSApplicationActivationOptions::empty())
+        if running.isActive() {
+            return true;
+        }
+        let _ = running.unhide();
+        let _ =
+            running.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        for _ in 0..25 {
+            if running.isActive() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        running.isActive()
     }
 }
 
@@ -226,9 +352,12 @@ mod win {
         if hwnd.0.is_null() {
             return None;
         }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid as *mut u32)) };
         let name = process_name(hwnd).unwrap_or_default();
         Some(FrontmostApp {
             hwnd: hwnd.0 as isize,
+            pid,
             name,
         })
     }
